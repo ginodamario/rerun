@@ -77,18 +77,6 @@ pub fn data_result_time_range(
         .unwrap_or(AbsoluteTimeRange::EMPTY)
 }
 
-/// The range we should be using for queries in time series visualizers.
-///
-/// This cuts the configured time range with what the view is looking at right now.
-pub fn determine_query_range(
-    ctx: &ViewContext<'_>,
-    configured_time_range: AbsoluteTimeRange,
-) -> Result<AbsoluteTimeRange, ViewPropertyQueryError> {
-    Ok(view_time_range(ctx)?
-        .intersection(configured_time_range)
-        .unwrap_or(AbsoluteTimeRange::EMPTY))
-}
-
 /// The time range the view is looking at right now.
 pub fn view_time_range(ctx: &ViewContext<'_>) -> Result<AbsoluteTimeRange, ViewPropertyQueryError> {
     let current_time = ctx

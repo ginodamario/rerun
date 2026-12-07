@@ -180,6 +180,7 @@ impl CommandKind {
                 | UICommand::ExpandBlueprintPanel
                 | UICommand::ToggleSelectionPanel
                 | UICommand::ExpandSelectionPanel
+                | UICommand::CloseSidePanels
                 | UICommand::ToggleAgentPanel
                 | UICommand::OpenSettings
                 | UICommand::ToggleFullscreen
@@ -222,6 +223,8 @@ impl CommandKind {
                 | RecordingCommandKind::ResetBlueprint
                 | RecordingCommandKind::ToggleTimePanel
                 | RecordingCommandKind::TogglePlayPause
+                | RecordingCommandKind::JumpToTime
+                | RecordingCommandKind::ToggleReferenceCursor
                 | RecordingCommandKind::SeekToPreviousEvent
                 | RecordingCommandKind::SeekToNextEvent
                 | RecordingCommandKind::SeekBackwardShort
@@ -230,6 +233,8 @@ impl CommandKind {
                 | RecordingCommandKind::SeekForwardLong
                 | RecordingCommandKind::SeekToStart
                 | RecordingCommandKind::SeekToEndAndFollow
+                | RecordingCommandKind::HalvePlaybackSpeed
+                | RecordingCommandKind::DoublePlaybackSpeed
                 | RecordingCommandKind::PlaybackSpeed(_) => false,
 
                 #[cfg(debug_assertions)]
@@ -292,6 +297,7 @@ impl CommandKind {
                 | UICommand::ExpandBlueprintPanel
                 | UICommand::ToggleSelectionPanel
                 | UICommand::ExpandSelectionPanel
+                | UICommand::CloseSidePanels
                 | UICommand::ToggleAgentPanel
                 | UICommand::OpenSettings
                 | UICommand::ToggleFullscreen
@@ -331,6 +337,8 @@ impl CommandKind {
                 | RecordingCommandKind::OpenAddViewOrContainerDialog
                 | RecordingCommandKind::ToggleTimePanel
                 | RecordingCommandKind::TogglePlayPause
+                | RecordingCommandKind::JumpToTime
+                | RecordingCommandKind::ToggleReferenceCursor
                 | RecordingCommandKind::SeekToPreviousEvent
                 | RecordingCommandKind::SeekToNextEvent
                 | RecordingCommandKind::SeekBackwardShort
@@ -339,6 +347,8 @@ impl CommandKind {
                 | RecordingCommandKind::SeekForwardLong
                 | RecordingCommandKind::SeekToStart
                 | RecordingCommandKind::SeekToEndAndFollow
+                | RecordingCommandKind::HalvePlaybackSpeed
+                | RecordingCommandKind::DoublePlaybackSpeed
                 | RecordingCommandKind::PlaybackSpeed(_) => false,
 
                 #[cfg(debug_assertions)]
@@ -412,6 +422,7 @@ impl CommandKind {
                 | UICommand::ExpandBlueprintPanel
                 | UICommand::ToggleSelectionPanel
                 | UICommand::ExpandSelectionPanel
+                | UICommand::CloseSidePanels
                 | UICommand::ToggleAgentPanel
                 | UICommand::OpenSettings
                 | UICommand::ToggleFullscreen
@@ -448,6 +459,8 @@ impl CommandKind {
                 | RecordingCommandKind::OpenAddViewOrContainerDialog
                 | RecordingCommandKind::ToggleTimePanel
                 | RecordingCommandKind::TogglePlayPause
+                | RecordingCommandKind::JumpToTime
+                | RecordingCommandKind::ToggleReferenceCursor
                 | RecordingCommandKind::SeekToPreviousEvent
                 | RecordingCommandKind::SeekToNextEvent
                 | RecordingCommandKind::SeekBackwardShort
@@ -456,6 +469,8 @@ impl CommandKind {
                 | RecordingCommandKind::SeekForwardLong
                 | RecordingCommandKind::SeekToStart
                 | RecordingCommandKind::SeekToEndAndFollow
+                | RecordingCommandKind::HalvePlaybackSpeed
+                | RecordingCommandKind::DoublePlaybackSpeed
                 | RecordingCommandKind::PlaybackSpeed(_) => true,
 
                 #[cfg(debug_assertions)]

@@ -77,6 +77,8 @@ pub enum RecordingCommandKind {
 
     // Playback:
     TogglePlayPause,
+    JumpToTime,
+    ToggleReferenceCursor,
     SeekToPreviousEvent,
     SeekToNextEvent,
     SeekBackwardShort,
@@ -85,6 +87,8 @@ pub enum RecordingCommandKind {
     SeekForwardLong,
     SeekToStart,
     SeekToEndAndFollow,
+    HalvePlaybackSpeed,
+    DoublePlaybackSpeed,
     PlaybackSpeed(SetPlaybackSpeed),
 
     // Dev-tools:
@@ -270,6 +274,14 @@ impl RecordingCommandKind {
             ),
 
             Self::TogglePlayPause => ("Toggle play/pause", "Either play or pause the time"),
+            Self::JumpToTime => (
+                "Jump to time…",
+                "Select the current time and enter a timestamp to jump to",
+            ),
+            Self::ToggleReferenceCursor => (
+                "Toggle reference cursor",
+                "Pin the reference cursor at the playback time or clear it. Drag its diamond in any time series plot to move it.",
+            ),
             Self::SeekToPreviousEvent => (
                 "Previous event",
                 "Move the time marker back to the previous point in time that has any logged data",
@@ -300,6 +312,10 @@ impl RecordingCommandKind {
                 "Go to end of timeline and follow the latest data as it streams in",
             ),
 
+            Self::HalvePlaybackSpeed => ("Halve playback speed", "Play at half the current speed"),
+            Self::DoublePlaybackSpeed => {
+                ("Double playback speed", "Play at twice the current speed")
+            }
             Self::PlaybackSpeed(_) => (
                 "Set playback speed",
                 "This is a chord, so you can press 5+0 to set the speed to 50x",
@@ -379,6 +395,8 @@ impl RecordingCommandKind {
             Self::ToggleBlueprintInspectionPanel => smallvec![ctrl_shift(Key::I)],
 
             Self::TogglePlayPause => smallvec![key(Key::Space)],
+            Self::JumpToTime => smallvec![key(Key::T)],
+            Self::ToggleReferenceCursor => smallvec![key(Key::C)],
             Self::SeekToPreviousEvent => smallvec![cmd(Key::ArrowLeft)],
             Self::SeekToNextEvent => smallvec![cmd(Key::ArrowRight)],
             Self::SeekBackwardShort => smallvec![key(Key::ArrowLeft)],
@@ -388,6 +406,8 @@ impl RecordingCommandKind {
             Self::SeekToStart => smallvec![cmd_shift(Key::ArrowLeft)],
             Self::SeekToEndAndFollow => smallvec![cmd_shift(Key::ArrowRight)],
 
+            Self::HalvePlaybackSpeed => smallvec![key(Key::OpenBracket)],
+            Self::DoublePlaybackSpeed => smallvec![key(Key::CloseBracket)],
             Self::PlaybackSpeed(_) => {
                 // This is a chord, so no single shortcut.
                 smallvec![]

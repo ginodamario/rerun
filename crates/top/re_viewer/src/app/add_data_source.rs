@@ -120,6 +120,17 @@ impl AppCore {
                 #[cfg(target_arch = "wasm32")]
                 file,
             } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if matches!(
+                    file_source,
+                    FileSource::FileDialog { .. } | FileSource::DragAndDrop { .. }
+                ) && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rbl"))
+                {
+                    self.state.remember_blueprint_file(path);
+                }
+
                 if self.should_register_via_internal_catalog(file_source, path) {
                     self.register_via_internal_catalog(
                         path,

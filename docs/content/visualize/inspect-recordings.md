@@ -44,6 +44,18 @@ The timeline panel controls playback, picks the active [timeline](../data-model/
 You can change the playback speed, jump to the start or the end of the timeline, step from one event to the next, or step by a fixed time, such as 0.1 s or 1 s.
 You can also select a time range, then loop it, save it to a file, or share a link to it.
 
+Press `[` to halve the playback speed or `]` to double it.
+Press `T` to select the **Current time** field, type a timestamp, and press `Enter` to jump there.
+Use a tick number on a sequence timeline or a duration such as `12.5s` on a duration timeline.
+Press `Esc` to cancel the edit.
+
+### Data tooltips
+
+Hover over an entity in the blueprint panel to see its path and data summary.
+To hide data tooltips, turn off **Settings → General → Show data tooltips in Streams and Blueprint**.
+You can still hold `X` over an entity, component, or event in Streams, or an entity in the blueprint panel, to see its details.
+Release `X` to hide the tooltip.
+
 ### Linking views
 
 Hovering and selection are shared by all views.
@@ -109,6 +121,8 @@ To control automatic views from code, see [Keep or stop the heuristic layout](#k
 
 Choose **Save blueprint…** in the **File** menu to save the current recording blueprint.
 Open an `.rbl` file with **Open file…**, or drag it into the Viewer.
+The desktop Viewer remembers the folder where you last opened or saved a blueprint.
+Both **Open file…** and **Save blueprint…** start in that folder the next time you use them, even after restarting the Viewer.
 For loading from code, including C++, see [Loading blueprints from any language](#loading-blueprints-from-any-language).
 
 ### Share a default recording layout
