@@ -19,7 +19,7 @@
 namespace rerun::blueprint::archetypes {
     /// **Archetype**: Configuration for plot interaction behavior.
     struct PlotInteraction {
-        /// How the tooltip behaves when hovering over the plot.
+        /// Where the plot shows series values.
         std::optional<ComponentBatch> tooltip_mode;
 
         /// When data point markers are displayed on line series.
@@ -55,7 +55,7 @@ namespace rerun::blueprint::archetypes {
         /// Clear all the fields of a `PlotInteraction`.
         static PlotInteraction clear_fields();
 
-        /// How the tooltip behaves when hovering over the plot.
+        /// Where the plot shows series values.
         PlotInteraction with_tooltip_mode(
             const rerun::blueprint::components::TooltipMode& _tooltip_mode
         ) && {

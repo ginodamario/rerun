@@ -27,7 +27,7 @@ use ::std::borrow::Cow;
 /// **Archetype**: Configuration for plot interaction behavior.
 #[derive(Clone, Debug, Default, ::re_byte_size::SizeBytes)]
 pub struct PlotInteraction {
-    /// How the tooltip behaves when hovering over the plot.
+    /// Where the plot shows series values.
     pub tooltip_mode: Option<SerializedComponentBatch>,
 
     /// When data point markers are displayed on line series.
@@ -196,7 +196,7 @@ impl PlotInteraction {
         }
     }
 
-    /// How the tooltip behaves when hovering over the plot.
+    /// Where the plot shows series values.
     #[inline]
     pub fn with_tooltip_mode(
         mut self,

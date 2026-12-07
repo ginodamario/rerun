@@ -54,7 +54,11 @@ The timeline controls sit at the top of the timeline panel and allow you to cont
 
 They play, pause, step, and loop time like a video player.
 When looping you can choose to loop through the whole recording, or just a sub-section of timeline that you select.
-The rate of playback can also be sped up or slowed down by adjusting the rate multiplier.
+Adjust the playback speed multiplier directly, or press `[` to halve the current speed and `]` to double it.
+
+Press `T` to select the **Current time** field, type a timestamp, and press `Enter` to jump there.
+Use a tick number on a sequence timeline or a duration such as `12.5s` on a duration timeline.
+Press `Esc` to cancel the edit.
 
 #### Streams
 
@@ -78,6 +82,10 @@ The tree on the left shows you all entities that were logged for this timeline.
 When you expand an entity you will see both the components that are associated with it, as well as any child entities.
 Selecting entities or events in the streams panel shows additional information in the selection panel about them respectively.
 
+To hide data tooltips, turn off **Settings → General → Show data tooltips in Streams and Blueprint**.
+Hold `X` over an entity, component, or event in Streams, or an entity in the Blueprint tree, to see its details.
+Release `X` to hide the tooltip.
+
 #### Discontinuity skipping
 Rerun automatically detects discontinuities in the selected timeline and will skip over them while playing.
 This is particularly useful whenever you have large gaps in the timestamps of your data recordings.
@@ -97,6 +105,9 @@ You can grab the title of any view to dock it to different parts of the viewport
 The blueprint panel shows the recording layout as a tree of containers, views, and the entities in each view.
 Use the eye icon to show or hide an item, or the remove button to remove it from the layout.
 Select an entity in a view to change its visualizers and other per-view settings in the selection panel.
+
+Hover over an entity to see its path and data summary.
+If you turn off **Show data tooltips in Streams and Blueprint** in Viewer **Settings → General**, hold `X` over the entity to show that summary.
 
 See [Customize your visualization](customize-views.md) for visualizers and overrides, and [Recording layout and blueprints](#recording-layout-and-blueprints) for saving and resetting layouts.
 
@@ -187,6 +198,8 @@ To control automatic views from code, see [Keep or stop automatic views](#keep-o
 
 Choose **Save blueprint…** in the File menu to save the current recording blueprint.
 Open an `.rbl` with **Open file…** or drag it into the Viewer.
+The desktop Viewer remembers the folder where you last opened or saved a blueprint.
+Both **Open file…** and **Save blueprint…** start in that folder the next time you use them, even after restarting the Viewer.
 Recording blueprint files can be shared and version controlled.
 For loading from code, including C++, see [Loading blueprints from any language](#loading-blueprints-from-any-language).
 
