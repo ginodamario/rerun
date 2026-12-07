@@ -11,6 +11,7 @@
 #include "encodings/selected_columns.hpp"
 #include "encodings/sort_by.hpp"
 #include "encodings/sort_direction.hpp"
+#include "encodings/state_lane_source.hpp"
 #include "encodings/tensor_dimension_index_slider.hpp"
 #include "encodings/text_log_column.hpp"
 #include "encodings/text_log_column_kind.hpp"

@@ -47,6 +47,7 @@
 #include "components/selected_columns.hpp"
 #include "components/sort_by.hpp"
 #include "components/sql_filter_expression.hpp"
+#include "components/state_background.hpp"
 #include "components/table_layout_kind.hpp"
 #include "components/tensor_dimension_index_slider.hpp"
 #include "components/text_log_column.hpp"

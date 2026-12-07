@@ -7,16 +7,351 @@ use re_log_types::external::arrow::datatypes::{DataType, Field};
 use re_log_types::{EntityPath, TimePoint, Timeline, TimelineName};
 use re_sdk_types::archetypes::{self, Scalars, SeriesLines, SeriesPoints, Transform3D};
 use re_sdk_types::blueprint;
-use re_sdk_types::blueprint::archetypes::VisibleTimeRanges;
+use re_sdk_types::blueprint::archetypes::{ScalarAxis, TimeAxis, VisibleTimeRanges};
 use re_sdk_types::encodings::{self, TimeRange};
 use re_sdk_types::{DynamicArchetype, ToArrow as _, VisualizableArchetype as _, components};
 use re_test_context::TestContext;
 use re_test_context::VisualizerBlueprintContext as _;
-use re_test_context::external::egui_kittest::SnapshotResults;
+use re_test_context::external::egui_kittest::{Harness, SnapshotResults, kittest::Queryable as _};
 use re_test_viewport::TestContextExt as _;
 use re_view_time_series::TimeSeriesView;
 use re_viewer_context::{BlueprintContext as _, ViewClass as _, ViewId};
-use re_viewport_blueprint::ViewBlueprint;
+use re_viewport_blueprint::{ViewBlueprint, ViewProperty};
+
+#[test]
+fn double_clicking_scalar_axis_unsets_scalar_range() {
+    let mut test_context = TestContext::new_with_view_class::<TimeSeriesView>();
+    let timeline = Timeline::log_tick();
+    for (tick, value) in [(1, 2.0), (2, 4.0)] {
+        test_context.log_entity("plot", |builder| {
+            builder.with_archetype_auto_row([(timeline, tick)], &Scalars::single(value))
+        });
+    }
+    test_context.set_active_timeline(*timeline.name());
+
+    let fixed_range = components::Range1D::new(-10.0, 10.0);
+    let view_id =
+        test_context.setup_viewport_blueprint(|ctx, blueprint| {
+            let view = ViewBlueprint::new_with_root_wildcard(TimeSeriesView::identifier());
+            ViewProperty::from_archetype_for_view::<ScalarAxis>(ctx, view.id)
+                .save_blueprint_component(ctx, &ScalarAxis::descriptor_range(), &fixed_range);
+            blueprint.add_view_at_root(view)
+        });
+
+    // Unsetting must also work when the default blueprint supplies a fixed range.
+    let default_blueprint_id = test_context.active_blueprint().store_id().clone();
+    let store_hub = test_context.store_hub.get_mut();
+    store_hub
+        .set_default_blueprint_for_app(&default_blueprint_id)
+        .unwrap();
+    store_hub
+        .set_cloned_blueprint_active_for_app(&default_blueprint_id)
+        .unwrap();
+
+    let time_range = blueprint::components::TimeRange(TimeRange::from_cursor_plus_minus(10));
+    test_context.with_blueprint_ctx(|ctx, _| {
+        ViewProperty::from_archetype_for_view::<TimeAxis>(&ctx, view_id).save_blueprint_component(
+            &ctx,
+            &TimeAxis::descriptor_view_range(),
+            &time_range,
+        );
+    });
+
+    let size = egui::vec2(500.0, 300.0);
+    let mut harness = test_context
+        .setup_kittest_for_rendering_ui(size)
+        .with_step_dt(1.0 / 60.0)
+        .build_ui(|ui| test_context.run_with_single_view(ui, view_id));
+    harness.run();
+    assert_eq!(
+        axis_ranges(&test_context, view_id),
+        (Some(fixed_range), Some(time_range))
+    );
+
+    double_click_at(&mut harness, egui::pos2(12.0, size.y / 2.0));
+
+    assert_eq!(
+        axis_ranges(&test_context, view_id),
+        (None, Some(time_range))
+    );
+}
+
+#[test]
+fn double_clicking_time_axis_fits_timeline_and_follows_cursor() {
+    check_timeline_fit(
+        egui::pos2(250.0, 286.0),
+        Some(components::Range1D::new(-10.0, 10.0)),
+    );
+}
+
+#[test]
+fn zooming_axes_during_playback() {
+    use blueprint::components::PlayState;
+    use encodings::TimeRangeBoundary::CursorRelative;
+    use re_viewer_context::TimeControlCommand;
+
+    let mut test_context = TestContext::new_with_view_class::<TimeSeriesView>();
+    let timeline = Timeline::log_tick();
+    for tick in [0, 10_000] {
+        test_context.log_entity("plot", |builder| {
+            builder.with_archetype_auto_row([(timeline, tick)], &Scalars::single(1.0))
+        });
+    }
+    test_context.set_active_timeline(*timeline.name());
+    test_context.send_time_commands(
+        test_context.active_store_id(),
+        [TimeControlCommand::SetPlayState(PlayState::Playing)],
+    );
+    test_context.set_time(5000_i64);
+    let fixed_y = components::Range1D::new(-10.0, 10.0);
+    let view_id = test_context.setup_viewport_blueprint(|ctx, blueprint| {
+        let view = ViewBlueprint::new_with_root_wildcard(TimeSeriesView::identifier());
+        ctx.save_blueprint_archetype(
+            ViewProperty::from_archetype_for_view::<ScalarAxis>(ctx, view.id).blueprint_store_path,
+            &ScalarAxis::new().with_range(fixed_y),
+        );
+        ctx.save_blueprint_archetype(
+            ViewProperty::from_archetype_for_view::<TimeAxis>(ctx, view.id).blueprint_store_path,
+            &TimeAxis::new().with_view_range(TimeRange::from_cursor_plus_minus(1000)),
+        );
+        blueprint.add_view_at_root(view)
+    });
+    let mut harness = test_context
+        .setup_kittest_for_rendering_ui(egui::vec2(500.0, 300.0))
+        .build_ui(|ui| test_context.run_with_single_view(ui, view_id));
+    harness.run();
+
+    let spans = || {
+        let (scalar, time) = axis_ranges(&test_context, view_id);
+        let range = time.unwrap();
+        let (CursorRelative(start), CursorRelative(end)) = (range.start, range.end) else {
+            panic!("zoom should keep both boundaries relative to the playing cursor");
+        };
+        let scalar = scalar.unwrap();
+        (end.0 - start.0, scalar.end() - scalar.start())
+    };
+    let start = egui::pos2(300.0, 286.0);
+    harness.hover_at(start);
+    harness.drag_at(start);
+    harness.step();
+    harness.hover_at(start - egui::vec2(12.0, 0.0));
+    harness.step();
+    let (slow_zoom, _) = spans();
+    assert!(slow_zoom > 2000, "a short leftward drag should zoom out");
+
+    test_context.set_time(5100_i64);
+    harness.hover_at(start - egui::vec2(82.0, 0.0));
+    harness.step();
+    let (fast_zoom, _) = spans();
+    assert!(
+        fast_zoom > slow_zoom,
+        "a fast leftward drag should keep zooming out"
+    );
+
+    test_context.set_time(5200_i64);
+    harness.hover_at(start);
+    harness.step();
+    harness.drop_at(start);
+    harness.run();
+    let (x_width, y_height) = spans();
+    assert!(
+        x_width.abs_diff(2000) <= 2,
+        "dragging back to the start should recover the original width within tick rounding"
+    );
+    assert_eq!(y_height, 20.0);
+
+    let start = egui::pos2(12.0, 150.0);
+    let end = start - egui::vec2(0.0, 70.0);
+    harness.hover_at(start);
+    harness.drag_at(start);
+    harness.hover_at(end);
+    harness.drop_at(end);
+    harness.run();
+    let (x_after_drag, y_after_drag) = spans();
+    assert_eq!(x_after_drag, x_width);
+    assert!(
+        y_after_drag > y_height,
+        "a fast upward drag should zoom out"
+    );
+
+    test_context.set_time(5300_i64);
+    harness.hover_at(egui::pos2(250.0, 150.0));
+    harness.event(egui::Event::Zoom(2.0));
+    harness.run();
+    let (x_after_pinch, y_after_pinch) = spans();
+    assert!(x_after_pinch < x_after_drag && y_after_pinch < y_after_drag);
+    assert_eq!(
+        test_context.time_ctrl.read().play_state(),
+        PlayState::Playing
+    );
+}
+
+#[test]
+fn double_clicking_plot_background_fits_both_axes() {
+    check_timeline_fit(egui::pos2(400.0, 200.0), None);
+}
+
+fn check_timeline_fit(click: egui::Pos2, expected_y: Option<components::Range1D>) {
+    let mut test_context = TestContext::new_with_view_class::<TimeSeriesView>();
+    let timeline = Timeline::new_sequence("tick");
+    for tick in [100, 1200] {
+        test_context.log_entity("plot", |builder| {
+            builder.with_archetype_auto_row([(timeline, tick)], &Scalars::single(4.0))
+        });
+    }
+    // The active timeline extends beyond the plotted series at both ends.
+    for tick in [10, 3010] {
+        test_context.log_entity("events", |builder| {
+            builder.with_archetype_auto_row([(timeline, tick)], &archetypes::TextLog::new("event"))
+        });
+    }
+    test_context.set_active_timeline(*timeline.name());
+    test_context.set_time(310_i64);
+
+    let fixed_y = components::Range1D::new(-10.0, 10.0);
+    let view_id = test_context.setup_viewport_blueprint(|ctx, blueprint| {
+        let view = ViewBlueprint::new_with_root_wildcard(TimeSeriesView::identifier());
+        ctx.save_blueprint_archetype(
+            ViewProperty::from_archetype_for_view::<ScalarAxis>(ctx, view.id).blueprint_store_path,
+            &ScalarAxis::new().with_range(fixed_y),
+        );
+        ctx.save_blueprint_archetype(
+            ViewProperty::from_archetype_for_view::<TimeAxis>(ctx, view.id).blueprint_store_path,
+            &TimeAxis::new().with_view_range(TimeRange {
+                start: encodings::TimeRangeBoundary::Absolute(200.into()),
+                end: encodings::TimeRangeBoundary::Absolute(400.into()),
+            }),
+        );
+        blueprint.add_view_at_root(view)
+    });
+
+    let size = egui::vec2(500.0, 300.0);
+    let mut harness = test_context
+        .setup_kittest_for_rendering_ui(size)
+        .with_step_dt(1.0 / 60.0)
+        .build_ui(|ui| test_context.run_with_single_view(ui, view_id));
+    harness.run();
+    double_click_at(&mut harness, click);
+    harness.run();
+
+    let fitted_time_range = TimeRange {
+        start: encodings::TimeRangeBoundary::CursorRelative((-300).into()),
+        end: encodings::TimeRangeBoundary::CursorRelative(2700.into()),
+    };
+    assert_eq!(
+        axis_ranges(&test_context, view_id),
+        (expected_y, Some(fitted_time_range.into()))
+    );
+
+    // As time advances, the window scrolls and the cursor stays at the same screen position.
+    let cursor_label_x = harness.get_by_label("#310").rect().left();
+    test_context.set_time(910_i64);
+    harness.run();
+    assert_eq!(harness.get_by_label("#910").rect().left(), cursor_label_x);
+}
+
+fn axis_ranges(
+    test_context: &TestContext,
+    view_id: ViewId,
+) -> (
+    Option<components::Range1D>,
+    Option<blueprint::components::TimeRange>,
+) {
+    test_context.with_blueprint_ctx(|ctx, _| {
+        let scalar = ViewProperty::from_archetype_for_view::<ScalarAxis>(&ctx, view_id);
+        let time = ViewProperty::from_archetype_for_view::<TimeAxis>(&ctx, view_id);
+        (
+            scalar
+                .component_or_empty::<components::Range1D>(ScalarAxis::descriptor_range().component)
+                .expect("failed to read the scalar axis range"),
+            time.component_or_empty::<blueprint::components::TimeRange>(
+                TimeAxis::descriptor_view_range().component,
+            )
+            .expect("failed to read the time axis range"),
+        )
+    })
+}
+
+fn double_click_at(harness: &mut Harness<'_>, pos: egui::Pos2) {
+    harness.hover_at(pos);
+    for pressed in [true, false, true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    harness.step();
+}
+
+#[test]
+fn shift_tap_and_drag_zooms_like_secondary_drag() {
+    let zoom = |button, modifiers| {
+        let mut test_context = TestContext::new_with_view_class::<TimeSeriesView>();
+        let timeline = Timeline::log_tick();
+        for tick in [0, 100] {
+            test_context.log_entity("plot", |builder| {
+                builder.with_archetype_auto_row([(timeline, tick)], &Scalars::single(tick as f64))
+            });
+        }
+        test_context.set_active_timeline(*timeline.name());
+        test_context.set_time(80_i64);
+        let view_id = test_context.setup_viewport_blueprint(|_ctx, blueprint| {
+            blueprint.add_view_at_root(ViewBlueprint::new_with_root_wildcard(
+                TimeSeriesView::identifier(),
+            ))
+        });
+        let mut harness = test_context
+            .setup_kittest_for_rendering_ui(egui::vec2(500.0, 300.0))
+            .with_step_dt(1.0 / 60.0)
+            .build_ui(|ui| test_context.run_with_single_view(ui, view_id));
+        harness.run();
+
+        // Start at the time marker to also exercise the competition with cursor dragging.
+        let start = egui::pos2(400.0, 100.0);
+        let end = egui::pos2(150.0, 200.0);
+        let button_event = |pos, pressed, modifiers| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers,
+        };
+        harness.hover_at(start);
+        harness.event(egui::Event::ModifiersChanged(modifiers));
+        if button == egui::PointerButton::Primary {
+            // A trackpad tap followed by a held second tap generates a click, then a press.
+            harness.event(button_event(start, true, modifiers));
+            harness.event(button_event(start, false, modifiers));
+        }
+        harness.event(button_event(start, true, modifiers));
+        harness.hover_at(start + egui::vec2(-8.0, 4.0));
+        harness.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        harness.hover_at(end);
+        harness.step();
+        assert_eq!(
+            axis_ranges(&test_context, view_id),
+            (None, None),
+            "dragging should preview the box before applying the zoom"
+        );
+        if button == egui::PointerButton::Primary {
+            harness.snapshot("shift_drag_box_zoom");
+        }
+
+        harness.event(button_event(end, false, egui::Modifiers::NONE));
+        harness.run();
+        assert_eq!(test_context.time_ctrl.read().time_i64(), Some(80));
+        axis_ranges(&test_context, view_id)
+    };
+
+    let trackpad = zoom(egui::PointerButton::Primary, egui::Modifiers::SHIFT);
+    let mouse = zoom(egui::PointerButton::Secondary, egui::Modifiers::NONE);
+    assert!(
+        trackpad.0.is_some() && trackpad.1.is_some(),
+        "box zoom should set both axis ranges"
+    );
+    assert_eq!(trackpad, mouse);
+}
 
 #[test]
 pub fn test_blueprint_overrides_and_defaults_with_time_series() {

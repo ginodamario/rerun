@@ -43,6 +43,41 @@ async fn menu_hides_commands_without_a_target() {
 }
 
 #[tokio::test]
+async fn brackets_scale_the_current_playback_speed() {
+    use egui::Key;
+    use egui_kittest::kittest::NodeT as _;
+    use re_log_types::StoreId;
+    use re_viewer_context::{Route, SystemCommand, SystemCommandSender as _};
+
+    let mut harness = viewer_test_utils::viewer_harness(&HarnessOptions::default());
+    let recording_id = StoreId::recording("test_app", "playback_speed");
+    let app = harness.state_mut();
+    app.store_hub_mut().entity_db_entry(&recording_id);
+    app.command_sender
+        .send_system(SystemCommand::SetRoute(Route::LocalRecording {
+            recording_id,
+        }));
+    harness.run_ok();
+
+    for (key, expected) in [
+        (Key::Num3, 3.0),
+        (Key::CloseBracket, 6.0),
+        (Key::OpenBracket, 3.0),
+        (Key::OpenBracket, 1.5),
+    ] {
+        harness.key_press(key);
+        harness.run_ok();
+        assert_eq!(
+            harness
+                .get_by_label("Playback speed")
+                .accesskit_node()
+                .numeric_value(),
+            Some(expected)
+        );
+    }
+}
+
+#[tokio::test]
 async fn menu_opens_about_from_shared_commands() {
     let mut harness = viewer_test_utils::viewer_harness(&HarnessOptions::default());
     harness.get_by_label("Menu").click();
@@ -97,6 +132,88 @@ async fn settings_screen() {
 
         snapshot_results
             .add(harness.try_snapshot(format!("settings_screen_{}", os_snapshot_suffix(os))));
+
+        assert!(harness.state().app_options().show_panel_data_tooltips);
+        harness
+            .get_by_label("Show data tooltips in Streams and Blueprint")
+            .click();
+        harness.run_ok();
+        assert!(!harness.state().app_options().show_panel_data_tooltips);
+
+        for (choice, expected) in [("2", Some(2)), ("Automatic", None)] {
+            harness
+                .get_by_role_and_label(Role::ComboBox, "Time series tooltip decimal places")
+                .click();
+            harness.run_ok();
+            harness.get_by_label(choice).click();
+            harness.run_ok();
+            assert_eq!(
+                harness.state().app_options().time_series_tooltip_decimals,
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn hold_x_to_inspect_data_in_streams_and_blueprint() {
+    use re_sdk_types::archetypes::Scalars;
+    use re_test_viewport::TestContextExt as _;
+    use re_view_time_series::TimeSeriesView;
+    use re_viewer_context::{CollapseScope, ViewClass as _};
+    use re_viewport_blueprint::{ViewBlueprint, ViewportBlueprint};
+
+    re_time_panel::TimePanel::ensure_registered_subscribers();
+    let mut ctx = TestContext::new_with_view_class::<TimeSeriesView>();
+    ctx.app_options.show_panel_data_tooltips = false;
+    ctx.log_entity("speed", |builder| {
+        builder.with_archetype_auto_row([re_log_types::build_frame_nr(1)], &Scalars::single(12.0))
+    });
+    ctx.set_active_timeline("frame_nr");
+    let view = ctx.setup_viewport_blueprint(|_, blueprint| {
+        blueprint.add_view_at_root(ViewBlueprint::new_with_root_wildcard(
+            TimeSeriesView::identifier(),
+        ))
+    });
+
+    for show_streams in [true, false] {
+        let mut streams = re_time_panel::TimePanel::default();
+        let mut tree = re_blueprint_tree::BlueprintTree::default();
+        let mut harness = ctx
+            .setup_kittest_for_rendering_ui([700.0, 300.0])
+            .build_ui(|ui| {
+                ctx.run_ui(ui, |viewer, ui| {
+                    let blueprint =
+                        ViewportBlueprint::from_db(viewer.blueprint_db(), viewer.blueprint_query);
+                    if show_streams {
+                        streams.show_expanded_with_header(
+                            viewer,
+                            &viewer.active_recording_store_view_context(),
+                            &blueprint,
+                            ui,
+                            &mut Vec::new(),
+                        );
+                    } else {
+                        CollapseScope::BlueprintTree
+                            .view(view)
+                            .set_open(ui.ctx(), true);
+                        CollapseScope::BlueprintTree
+                            .data_result(view, re_log_types::EntityPath::root())
+                            .set_open(ui.ctx(), true);
+                        tree.show(viewer, &blueprint, ui, &ctx.view_states.lock());
+                    }
+                });
+            });
+        harness.run();
+        harness.get_by_label("speed").hover();
+        harness.run();
+        assert!(harness.query_by_label("Entity").is_none());
+        harness.key_down(egui::Key::X);
+        harness.run();
+        harness.get_by_label("Entity");
+        harness.key_up(egui::Key::X);
+        harness.run();
+        assert!(harness.query_by_label("Entity").is_none());
     }
 }
 

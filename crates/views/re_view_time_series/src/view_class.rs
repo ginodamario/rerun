@@ -7,6 +7,7 @@ use re_chunk_store::TimeType;
 use re_format::time::next_grid_tick_magnitude_nanos;
 use re_log_types::external::arrow::datatypes::DataType;
 use re_log_types::{AbsoluteTimeRange, EntityPath};
+use re_plot::tooltip::PlotTooltipStyle;
 use re_sdk_types::archetypes::{Measurements, Scalars, SeriesLines, SeriesPoints};
 use re_sdk_types::blueprint::archetypes::{
     PlotBackground, PlotInteraction, PlotLegend, ScalarAxis, TimeAxis,
@@ -16,15 +17,15 @@ use re_sdk_types::blueprint::components::{
     VisualizerInstructionId,
 };
 use re_sdk_types::components::{Color, Range1D, Visible};
-use re_sdk_types::encodings::TimeRange;
+use re_sdk_types::encodings::{TimeInt, TimeRange, TimeRangeBoundary};
 use re_sdk_types::{ComponentBatch as _, ComponentIdentifier, View as _, ViewClassIdentifier};
 use re_ui::{Help, MouseButtonText, ShortcutText, UiExt as _, list_item};
 use re_view::controls::{MOVE_TIME_CURSOR_BUTTON, SELECTION_RECT_ZOOM_BUTTON};
 use re_view::view_property_ui;
 use re_viewer_context::{
-    BlueprintContext as _, ComponentMatch, DataResultInteractionAddress, DragAndDropFeedback,
-    DragAndDropPayload, IdentifiedViewSystem as _, IndicatedEntities, PerVisualizerType,
-    QueryRange, RecommendedMappings, RecommendedView, RecommendedVisualizers,
+    AppOptions, BlueprintContext as _, ComponentMatch, DataResultInteractionAddress,
+    DragAndDropFeedback, DragAndDropPayload, IdentifiedViewSystem as _, IndicatedEntities,
+    PerVisualizerType, QueryRange, RecommendedMappings, RecommendedView, RecommendedVisualizers,
     SingleRequiredComponentMatch, SourceComponent, SystemExecutionOutput, ViewClass,
     ViewClassExt as _, ViewClassRegistryError, ViewContext, ViewQuery, ViewSpawnHeuristics,
     ViewState, ViewStateExt as _, ViewSystemExecutionError, ViewSystemIdentifier, ViewerContext,
@@ -34,10 +35,11 @@ use re_viewport_blueprint::ViewProperty;
 use smallvec::SmallVec;
 use vec1::Vec1;
 
-use crate::line_visualizer_system::{SeriesLinesOutput, SeriesLinesSystem};
-use crate::measurements_visualizer_system::{MeasurementsSeriesOutput, MeasurementsSeriesSystem};
+use crate::line_visualizer_system::SeriesLinesSystem;
+use crate::measurements_visualizer_system::MeasurementsSeriesSystem;
 use crate::naming::{SeriesInfo, SeriesNamesContext};
-use crate::point_visualizer_system::{SeriesPointsOutput, SeriesPointsSystem};
+use crate::plot_query::{CursorReading, TimeSeriesOutput};
+use crate::point_visualizer_system::SeriesPointsSystem;
 use crate::util::data_result_time_range;
 use crate::{MAX_NUM_NON_INDICATED_RECOMMENDED_VISUALIZERS_PER_ENTITY, PlotSeriesKind};
 
@@ -91,6 +93,9 @@ pub struct TimeSeriesViewState {
 
     /// Whether line-series data point markers are always displayed.
     pub always_show_line_data_markers: bool,
+
+    /// Latch the gesture on press so releasing Shift before the pointer doesn't start panning.
+    primary_press_with_shift: bool,
 }
 
 impl Default for TimeSeriesViewState {
@@ -104,6 +109,7 @@ impl Default for TimeSeriesViewState {
             plot_transform: None,
             time_per_pixel: 1.0,
             always_show_line_data_markers: false,
+            primary_press_with_shift: false,
         }
     }
 }
@@ -173,13 +179,18 @@ impl ViewClass for TimeSeriesView {
             )
             .control(
                 "Zoom to selection",
-                MouseButtonText::drag(SELECTION_RECT_ZOOM_BUTTON),
+                (
+                    ShortcutText::modifiers_and(os, egui::Modifiers::SHIFT, "drag"),
+                    "/",
+                    MouseButtonText::drag(SELECTION_RECT_ZOOM_BUTTON),
+                ),
             )
             .control(
                 "Move time cursor",
                 MouseButtonText::click(MOVE_TIME_CURSOR_BUTTON),
             )
-            .control("Reset view", "double-click")
+            .control("Fit timeline and follow cursor", "double-click X-axis")
+            .control("Fit both axes", "double-click background")
             .control_separator()
             .control("Hide/show series", "click legend")
             .control(
@@ -408,7 +419,7 @@ impl ViewClass for TimeSeriesView {
     fn ui(
         &self,
         ctx: &ViewerContext<'_>,
-        _missing_chunk_reporter: &re_viewer_context::MissingChunkReporter,
+        missing_chunk_reporter: &re_viewer_context::MissingChunkReporter,
         ui: &mut egui::Ui,
         state: &mut dyn ViewState,
         query: &ViewQuery<'_>,
@@ -423,13 +434,12 @@ impl ViewClass for TimeSeriesView {
         let re_renderer_draw_data: Vec<_> = system_output.drain_draw_data().collect();
 
         let line_series = system_output
-            .visualizer_data_or_default::<SeriesLinesOutput>(SeriesLinesSystem::identifier())?;
+            .visualizer_data_or_default::<TimeSeriesOutput>(SeriesLinesSystem::identifier())?;
         let point_series = system_output
-            .visualizer_data_or_default::<SeriesPointsOutput>(SeriesPointsSystem::identifier())?;
-        let measurements_series = system_output
-            .visualizer_data_or_default::<MeasurementsSeriesOutput>(
-                MeasurementsSeriesSystem::identifier(),
-            )?;
+            .visualizer_data_or_default::<TimeSeriesOutput>(SeriesPointsSystem::identifier())?;
+        let measurements_series = system_output.visualizer_data_or_default::<TimeSeriesOutput>(
+            MeasurementsSeriesSystem::identifier(),
+        )?;
 
         let all_plot_series: Vec<_> = chain!(
             &line_series.all_series,
@@ -516,6 +526,7 @@ impl ViewClass for TimeSeriesView {
                 .collect();
 
         let current_time = ctx.time_ctrl.time_i64();
+        let reference_time = ctx.time_ctrl.reference_time().map(|t| t.as_i64());
         let Some(timeline) = ctx.time_ctrl.timeline() else {
             return Ok(Default::default());
         };
@@ -544,9 +555,8 @@ impl ViewClass for TimeSeriesView {
 
         let recording = ctx.recording();
 
-        let timeline_range = recording
-            .time_range_for(timeline.name())
-            .unwrap_or(AbsoluteTimeRange::EVERYTHING);
+        let recording_time_range = recording.time_range_for(timeline.name());
+        let timeline_range = recording_time_range.unwrap_or(AbsoluteTimeRange::EVERYTHING);
 
         {
             // Get the full time range of data in the store for all visible entity paths.
@@ -608,7 +618,7 @@ impl ViewClass for TimeSeriesView {
 
         let time_axis = ViewProperty::from_archetype::<TimeAxis>(&view_ctx);
 
-        let view_current_time = re_sdk_types::encodings::TimeInt(
+        let view_current_time = TimeInt(
             current_time
                 .unwrap_or_default()
                 .at_least(timeline_range.min.as_i64()),
@@ -634,10 +644,9 @@ impl ViewClass for TimeSeriesView {
         let x_range = resolve_time_range(&view_time_range);
 
         let scalar_axis = ViewProperty::from_archetype::<ScalarAxis>(&view_ctx);
-        let y_range = scalar_axis.component_or_fallback::<Range1D>(
-            &view_ctx,
-            ScalarAxis::descriptor_range().component,
-        )?;
+        let scalar_range_component = ScalarAxis::descriptor_range();
+        let y_range = scalar_axis
+            .component_or_fallback::<Range1D>(&view_ctx, scalar_range_component.component)?;
         let y_range = make_range_sane(y_range);
 
         let zoom_lock = Vec2b::new(
@@ -671,12 +680,22 @@ impl ViewClass for TimeSeriesView {
             ui.style_mut().visuals.extreme_bg_color = background_color.into();
             let tokens = re_ui::design_tokens_of_visuals(ui.visuals());
 
+            let primary_box_zoom = ui.input(|input| {
+                if input.pointer.primary_pressed() {
+                    state.primary_press_with_shift =
+                        input.modifiers.contains(egui::Modifiers::SHIFT);
+                }
+                state.primary_press_with_shift
+                    && (input.pointer.primary_down() || input.pointer.primary_released())
+            });
             let mut plot = Plot::new(plot_id_src)
                 .id(plot_id)
                 .show_grid(**show_grid)
                 .grid_color(tokens.plot_grid_color)
                 .grid_fade(tokens.plot_grid_fade)
                 .auto_bounds(false)
+                .allow_double_click_reset(false)
+                .allow_axis_zoom_drag(false)
                 .allow_zoom(!zoom_lock)
                 .allow_scroll(!legend_hovered)
                 .custom_x_axes(vec![
@@ -699,6 +718,12 @@ impl ViewClass for TimeSeriesView {
                 .show_x(false)
                 .show_y(false);
 
+            if primary_box_zoom {
+                plot = plot
+                    .boxed_zoom_pointer_button(egui::PointerButton::Primary)
+                    .allow_drag(false);
+            }
+
             // Sharing the same cursor is always nice:
             plot = plot.link_cursor(egui::Id::unique(timeline.name()), [true; 2]);
 
@@ -713,10 +738,11 @@ impl ViewClass for TimeSeriesView {
                 }
             }
 
-            let mut plot_double_clicked = false;
             let mut new_view_time_range = None;
+            let plot_outer_rect = ui.available_rect_before_wrap();
+            let axis_ui = ui.new_child(egui::UiBuilder::new().id_salt(plot_id.with("axes")));
             let egui_plot::PlotResponse {
-                inner: (),
+                inner: (x_axis_double_clicked, y_axis_double_clicked),
                 response,
                 transform,
                 hovered_plot_item: _,
@@ -730,11 +756,28 @@ impl ViewClass for TimeSeriesView {
                         re_view::set_time_cursor(ctx, current_time, Some(&view_time_range.0), time);
                 }
 
-                plot_double_clicked = plot_ui.response().double_clicked();
-
-                // Let the user pick x and y ranges from the blueprint:
-                plot_ui.set_plot_bounds_y(y_range);
+                let frame = plot_ui.response().rect;
+                let (x_range, fit_x) = plot_axis_ui(
+                    &axis_ui,
+                    egui_plot::Axis::X,
+                    egui::Rect::from_x_y_ranges(
+                        frame.x_range(),
+                        frame.bottom()..=plot_outer_rect.bottom(),
+                    ),
+                    x_range,
+                );
+                let (y_range, fit_y) = plot_axis_ui(
+                    &axis_ui,
+                    egui_plot::Axis::Y,
+                    egui::Rect::from_x_y_ranges(
+                        plot_outer_rect.left()..=frame.left(),
+                        frame.y_range(),
+                    ),
+                    y_range,
+                );
                 plot_ui.set_plot_bounds_x(x_range);
+                plot_ui.set_plot_bounds_y(y_range);
+                (fit_x, fit_y)
             });
 
             // Merge per-series finite ranges from visible series (used as the
@@ -776,6 +819,28 @@ impl ViewClass for TimeSeriesView {
                 state.time_per_pixel = 1.0 / pixels_per_time.max(f64::EPSILON);
             }
 
+            let plot_window = AbsoluteTimeRange::new(
+                (transform.bounds().min()[0].floor() as i64).saturating_add(time_offset),
+                (transform.bounds().max()[0].ceil() as i64).saturating_add(time_offset),
+            );
+            if let Some(bands) = re_view_state_timeline::time_series_background(
+                ctx,
+                query,
+                plot_window,
+                missing_chunk_reporter,
+            ) {
+                for &(range, color) in bands.iter() {
+                    paint_time_range_highlight(
+                        ui,
+                        &response,
+                        &transform,
+                        time_offset,
+                        range,
+                        color,
+                    );
+                }
+            }
+
             // Cross-view time-range highlight (e.g. hovered state phase). Only paint
             // StateTimeline-kind highlights on the current timeline that carry a color.
             if let Some(highlight) = ctx.time_ctrl.highlighted_range()
@@ -802,11 +867,11 @@ impl ViewClass for TimeSeriesView {
                 re_renderer_draw_data,
             )?;
 
-            // Render the configured tooltip and use its closest series for interaction.
+            // Hover still targets plot items when the readout follows the time cursor.
             let view_ctx = self.view_context(ctx, query.view_id, state, query.space_origin);
             let hovered_data_result = (!legend_hovered)
                 .then(|| {
-                    show_time_series_tooltip(
+                    hover_time_series(
                         &view_ctx,
                         ui,
                         &response,
@@ -814,9 +879,13 @@ impl ViewClass for TimeSeriesView {
                         &all_plot_series,
                         time_offset,
                         time_type,
-                        timestamp_format,
+                        ctx.app_options(),
                         &plot_item_id_to_data_result_address,
-                        tooltip_mode,
+                        if reference_time.is_some() {
+                            TooltipMode::TimeCursor
+                        } else {
+                            tooltip_mode
+                        },
                     )
                 })
                 .flatten();
@@ -831,79 +900,86 @@ impl ViewClass for TimeSeriesView {
                 ctx.handle_select_hover_drag_interactions(&response, hovered, false);
             }
 
-            paint_time_cursor(
+            let reference_handle = reference_time.map(|time| {
+                let x = transform.position_from_point_x(time.saturating_sub(time_offset) as f64);
+                egui::Rect::from_center_size(
+                    egui::pos2(x, response.rect.top() + 9.0),
+                    egui::vec2(16.0, 18.0),
+                )
+            });
+            let reference_id = plot_id.with("reference_cursor");
+            let over_reference = reference_handle
+                .is_some_and(|handle| ui.rect_contains_pointer(handle.intersect(response.rect)));
+            let time_cursor = paint_time_cursor(
                 ctx,
                 ui,
                 &response,
                 &transform,
                 time_offset,
                 current_time,
+                timeline_range,
                 &view_time_range,
                 &mut new_view_time_range,
+                primary_box_zoom || over_reference || ui.is_being_dragged(reference_id),
             );
 
-            // Can determine whether we're resetting only now since we need to know whether there's a plot item hovered.
-            let is_resetting = plot_double_clicked && hovered_data_result.is_none();
+            let fit_both_axes =
+                response.double_clicked() && hovered_data_result.is_none() && !legend_hovered;
+            let new_x_range = transform_axis_range(transform, 0);
+            if (fit_both_axes || x_axis_double_clicked)
+                && let Some(range) = recording_time_range
+            {
+                new_view_time_range = Some(TimeRange {
+                    start: TimeRangeBoundary::CursorRelative(
+                        TimeInt::from(range.min) - view_current_time,
+                    ),
+                    end: TimeRangeBoundary::CursorRelative(
+                        TimeInt::from(range.max) - view_current_time,
+                    ),
+                });
+            } else if new_view_time_range.is_none() && new_x_range != x_range {
+                new_view_time_range = Some(re_view::recover_relative_boundaries_after_zoom_or_pan(
+                    re_view::time_axis_time_from_plot(new_x_range.start().into(), time_offset),
+                    re_view::time_axis_time_from_plot(new_x_range.end().into(), time_offset),
+                    &view_time_range,
+                    view_current_time,
+                ));
+            }
 
-            if is_resetting {
-                reset_view(ctx, &time_range_property, &scalar_axis);
-
-                ui.request_repaint(); // Make sure we get another frame with the view reset.
-            } else {
-                let unchanged_bounds = egui_plot::PlotBounds::from_min_max(
-                    [x_range.start(), y_range.start()],
-                    [x_range.end(), y_range.end()],
+            if let Some(range) =
+                new_view_time_range.map(re_sdk_types::blueprint::components::TimeRange)
+                && range != view_time_range
+            {
+                time_range_property.save_blueprint_component(
+                    ctx,
+                    &TimeAxis::descriptor_view_range(),
+                    &range,
                 );
+                ui.request_repaint();
+            }
 
-                if unchanged_bounds != *transform.bounds() || new_view_time_range.is_some() {
-                    if let Some(new_view_time_range) = new_view_time_range
-                        .or_else(|| {
-                            let new_x_range = transform_axis_range(transform, 0);
-
-                            if new_x_range == x_range {
-                                return None;
-                            }
-
-                            Some(re_view::recover_relative_boundaries_after_zoom_or_pan(
-                                re_view::time_axis_time_from_plot(
-                                    new_x_range.start().into(),
-                                    time_offset,
-                                ),
-                                re_view::time_axis_time_from_plot(
-                                    new_x_range.end().into(),
-                                    time_offset,
-                                ),
-                                &view_time_range,
-                                view_current_time,
-                            ))
-                        })
-                        .map(re_sdk_types::blueprint::components::TimeRange)
-                        && view_time_range != new_view_time_range
-                    {
-                        time_range_property.save_blueprint_component(
-                            ctx,
-                            &TimeAxis::descriptor_view_range(),
-                            &new_view_time_range,
-                        );
-                        ui.request_repaint(); // Make sure we get another frame with this new range applied.
-                    }
-
-                    let new_y_range = transform_axis_range(transform, 1);
-
-                    // Write new y_range if it has changed.
-                    if new_y_range != y_range {
-                        scalar_axis.save_blueprint_component(
-                            ctx,
-                            &ScalarAxis::descriptor_range(),
-                            &new_y_range,
-                        );
-                        ui.request_repaint(); // Make sure we get another frame with this new range applied.
-                    }
+            if fit_both_axes || y_axis_double_clicked {
+                if scalar_axis
+                    .component_raw(scalar_range_component.component)
+                    .is_some()
+                {
+                    scalar_axis.clear_blueprint_component(ctx, scalar_range_component);
+                    ui.request_repaint();
+                }
+            } else {
+                let new_y_range = transform_axis_range(transform, 1);
+                if new_y_range != y_range {
+                    scalar_axis.save_blueprint_component(
+                        ctx,
+                        &scalar_range_component,
+                        &new_y_range,
+                    );
+                    ui.request_repaint();
                 }
             }
 
             // Render our legend overlay and sync visibility with blueprint.
-            if *legend_visible.0 {
+            let legend_rect = if *legend_visible.0 {
                 // Build a map from label → whether any series with that label is globally hovered.
                 // Multiple series can share a label (e.g. /spiral[0] and /spiral[1]), so we OR
                 // across all of them.
@@ -974,6 +1050,72 @@ impl ViewClass for TimeSeriesView {
 
                 let hidden_items = legend_output.hidden_ids;
                 update_series_visibility_from_legend(ctx, query, &all_plot_series, &hidden_items);
+
+                legend_output.rect
+            } else {
+                None
+            };
+
+            if let Some(handle) = reference_handle {
+                reference_cursor_ui(
+                    ctx,
+                    ui,
+                    reference_id,
+                    handle,
+                    &transform,
+                    time_offset,
+                    timeline_range,
+                    primary_box_zoom,
+                );
+            }
+
+            if let (Some(reference), Some(time)) = (reference_time, current_time) {
+                let readings = chain!(
+                    &line_series.readings,
+                    &point_series.readings,
+                    &measurements_series.readings
+                );
+                show_time_cursor_values(
+                    ui,
+                    response.rect,
+                    &transform,
+                    readings,
+                    time,
+                    transform.position_from_point_x(time.saturating_sub(time_offset) as f64),
+                    Some(reference),
+                    time_type,
+                    ctx.app_options(),
+                    legend_rect,
+                );
+            } else if tooltip_mode == TooltipMode::TimeCursor
+                && let Some((time, time_x)) = time_cursor
+            {
+                let mut seen = ahash::HashSet::default();
+                let readings = all_plot_series.iter().filter_map(|series| {
+                    if !series.visible || matches!(series.kind, PlotSeriesKind::Clear) {
+                        return None;
+                    }
+                    let value = series_value_at_time(&series.points, series.kind, time)?;
+                    seen.insert(series.id()).then(|| CursorReading {
+                        label: tooltip_series_label(series),
+                        color: series.color,
+                        unit: series.unit.clone(),
+                        value: Some(value),
+                        reference_value: None,
+                    })
+                });
+                show_time_cursor_values(
+                    ui,
+                    response.rect,
+                    &transform,
+                    readings,
+                    time,
+                    time_x,
+                    None,
+                    time_type,
+                    ctx.app_options(),
+                    legend_rect,
+                );
             }
 
             Ok::<(), ViewSystemExecutionError>(())
@@ -1237,12 +1379,12 @@ fn all_scalar_mappings(
     )
 }
 
-/// Shows the configured time-series tooltip and returns the closest data result for interaction.
+/// Shows the hover tooltip if configured and finds the closest data result for interaction.
 ///
 /// Returns the hovered data result item for selection/highlighting, or `None` if
 /// no data point is close enough.
 #[expect(clippy::too_many_arguments)]
-fn show_time_series_tooltip(
+fn hover_time_series(
     ctx: &ViewContext<'_>,
     ui: &egui::Ui,
     response: &egui::Response,
@@ -1250,12 +1392,12 @@ fn show_time_series_tooltip(
     all_plot_series: &[&crate::PlotSeries],
     time_offset: i64,
     time_type: TimeType,
-    timestamp_format: re_log_types::TimestampFormat,
+    app_options: &AppOptions,
     plot_item_id_to_data_result_address: &ahash::HashMap<ItemId, DataResultInteractionAddress>,
     tooltip_mode: TooltipMode,
 ) -> Option<re_viewer_context::Item> {
     match tooltip_mode {
-        TooltipMode::Nearest => nearest_data_point_tooltip(
+        TooltipMode::Nearest | TooltipMode::TimeCursor => nearest_data_point_on_hover(
             ctx,
             ui,
             response,
@@ -1263,8 +1405,9 @@ fn show_time_series_tooltip(
             all_plot_series,
             time_offset,
             time_type,
-            timestamp_format,
+            app_options,
             plot_item_id_to_data_result_address,
+            tooltip_mode == TooltipMode::Nearest,
         ),
         TooltipMode::All => all_series_tooltip(
             ctx,
@@ -1274,14 +1417,14 @@ fn show_time_series_tooltip(
             all_plot_series,
             time_offset,
             time_type,
-            timestamp_format,
+            app_options,
             plot_item_id_to_data_result_address,
         ),
     }
 }
 
 #[expect(clippy::too_many_arguments)]
-fn nearest_data_point_tooltip(
+fn nearest_data_point_on_hover(
     ctx: &ViewContext<'_>,
     ui: &egui::Ui,
     response: &egui::Response,
@@ -1289,8 +1432,9 @@ fn nearest_data_point_tooltip(
     all_plot_series: &[&crate::PlotSeries],
     time_offset: i64,
     time_type: TimeType,
-    timestamp_format: re_log_types::TimestampFormat,
+    app_options: &AppOptions,
     plot_item_id_to_data_result_address: &ahash::HashMap<ItemId, DataResultInteractionAddress>,
+    show_tooltip: bool,
 ) -> Option<re_viewer_context::Item> {
     let hover_pos = match response.hover_pos() {
         Some(pos) if response.rect.contains(pos) => pos,
@@ -1344,40 +1488,33 @@ fn nearest_data_point_tooltip(
     let (_, series_idx) = closest?;
     let series = all_plot_series[series_idx];
 
-    // Draw a small dot at the hovered data point (always shown, no delay).
-    let plot_x = (closest_time.saturating_sub(time_offset)) as f64;
-    let point_screen_pos = transform.position_from_point(&PlotPoint::new(plot_x, closest_value));
-    let painter = ui.painter();
-    let series_color = series.color;
-    painter.circle_filled(point_screen_pos, 3.0, series_color);
+    if show_tooltip {
+        let plot_x = (closest_time.saturating_sub(time_offset)) as f64;
+        let point_screen_pos =
+            transform.position_from_point(&PlotPoint::new(plot_x, closest_value));
+        ui.painter()
+            .circle_filled(point_screen_pos, 3.0, series.color);
 
-    ctx.show_view_tooltip(|| {
-        // Strip the date to keep the tooltip compact, since most recordings don't span midnight.
-        // Formatting still auto-trims trailing zeros (ms → 3 digits, µs → 6, etc.).
-        let time_label = {
-            let tooltip_format = if time_type == TimeType::TimestampNs {
-                timestamp_format.with_date_visibility(re_log_types::DateVisibility::HideDate)
-            } else {
-                timestamp_format
-            };
-            time_type.format(
-                re_log_types::TimeInt::new_temporal(closest_time),
-                tooltip_format,
-            )
-        };
-        let y_value_text = tooltip_series_value(series, closest_value);
-        let display_label = tooltip_series_label(series);
+        ctx.show_view_tooltip(|| {
+            let time_label =
+                format_time_for_tooltip(closest_time, time_type, app_options.timestamp_format);
+            let y_value_text = tooltip_series_value(
+                series,
+                closest_value,
+                app_options.time_series_tooltip_decimals,
+            );
+            let display_label = tooltip_series_label(series);
 
-        re_plot::tooltip::show_plot_tooltip(
-            ui,
-            response,
-            series.id(),
-            &time_label,
-            &display_label,
-            &y_value_text,
-            series_color,
-        );
-    });
+            PlotTooltipStyle::Compact.show_at_pointer(
+                ui,
+                response,
+                series.id(),
+                &time_label,
+                [(display_label.as_str(), y_value_text.as_str(), series.color)],
+                0,
+            );
+        });
+    }
 
     // Map the hovered series to a data result for selection/highlighting.
     plot_item_id_to_data_result_address
@@ -1429,32 +1566,29 @@ struct TooltipSample {
     distance_sq: f32,
 }
 
-fn tooltip_value_at_hover(
+pub(crate) fn series_value_at_time(
     points: &[(i64, f64)],
     kind: PlotSeriesKind,
-    hover_time: i64,
+    time: i64,
 ) -> Option<f64> {
-    let index = match points.binary_search_by_key(&hover_time, |&(time, _)| time) {
-        Ok(index) => return Some(points[index].1),
-        Err(index) => index,
-    };
-
-    match kind {
-        PlotSeriesKind::Continuous | PlotSeriesKind::Stepped(_) => {
-            if index == 0 {
-                points.first().map(|(_, value)| *value)
-            } else if index == points.len() {
-                points.last().map(|(_, value)| *value)
-            } else {
-                let (time0, value0) = points[index - 1];
-                let (time1, value1) = points[index];
-                Some(interpolated_series_value(
-                    kind, hover_time, time0, value0, time1, value1,
-                ))
+    let value = match points.binary_search_by_key(&time, |&(sample_time, _)| sample_time) {
+        Ok(index) => points[index].1,
+        Err(index)
+            if matches!(
+                kind,
+                PlotSeriesKind::Continuous | PlotSeriesKind::Stepped(_)
+            ) =>
+        {
+            let &(time0, value0) = points.get(index.checked_sub(1)?)?;
+            let &(time1, value1) = points.get(index)?;
+            if !value0.is_finite() || !value1.is_finite() {
+                return None;
             }
+            interpolated_series_value(kind, time, time0, value0, time1, value1)
         }
-        PlotSeriesKind::Scatter(_) | PlotSeriesKind::Clear => None,
-    }
+        Err(_) => return None,
+    };
+    value.is_finite().then_some(value)
 }
 
 fn tooltip_sample_at_hover(
@@ -1464,13 +1598,9 @@ fn tooltip_sample_at_hover(
     transform: &egui_plot::PlotTransform,
     time_offset: i64,
 ) -> Option<TooltipSample> {
-    let index = series
-        .points
-        .partition_point(|&(time, _)| time < hover_time);
-
     let sample = match series.kind {
         PlotSeriesKind::Continuous | PlotSeriesKind::Stepped(_) => {
-            let value = tooltip_value_at_hover(&series.points, series.kind, hover_time)?;
+            let value = series_value_at_time(&series.points, series.kind, hover_time)?;
             let marker_point = transform.position_from_point(&PlotPoint::new(
                 (hover_time.saturating_sub(time_offset)) as f64,
                 value,
@@ -1490,6 +1620,9 @@ fn tooltip_sample_at_hover(
 
             const SAMPLE_PROXIMITY: f32 = 16.0;
 
+            let index = series
+                .points
+                .partition_point(|&(time, _)| time < hover_time);
             let candidate_indices = [index.saturating_sub(1), index.min(series.points.len() - 1)];
             let mut closest_sample = None;
             for candidate_index in candidate_indices {
@@ -1546,12 +1679,20 @@ fn tooltip_series_label(series: &crate::PlotSeries) -> String {
     }
 }
 
-fn tooltip_series_value(series: &crate::PlotSeries, value: f64) -> String {
-    let value = re_format::format_f64(value);
-    series
-        .unit
-        .as_ref()
-        .map_or_else(|| value.clone(), |unit| format!("{value} {unit}"))
+fn tooltip_series_value(series: &crate::PlotSeries, value: f64, decimals: Option<u8>) -> String {
+    format_series_value(value, series.unit.as_deref(), decimals)
+}
+
+fn format_series_value(value: f64, unit: Option<&str>, decimals: Option<u8>) -> String {
+    let value = match decimals {
+        Some(decimals) => format!("{value:.precision$}", precision = usize::from(decimals)),
+        None => re_format::format_f64(value),
+    };
+    if let Some(unit) = unit {
+        format!("{value} {unit}")
+    } else {
+        value
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1563,7 +1704,7 @@ fn all_series_tooltip(
     all_plot_series: &[&crate::PlotSeries],
     time_offset: i64,
     time_type: TimeType,
-    timestamp_format: re_log_types::TimestampFormat,
+    app_options: &AppOptions,
     plot_item_id_to_data_result_address: &ahash::HashMap<ItemId, DataResultInteractionAddress>,
 ) -> Option<re_viewer_context::Item> {
     re_tracing::profile_function!();
@@ -1611,7 +1752,11 @@ fn all_series_tooltip(
         if rows.len() < MAX_TOOLTIP_ROWS {
             rows.push((
                 tooltip_series_label(series),
-                tooltip_series_value(series, sample.value),
+                tooltip_series_value(
+                    series,
+                    sample.value,
+                    app_options.time_series_tooltip_decimals,
+                ),
                 series.color,
             ));
         }
@@ -1622,9 +1767,10 @@ fn all_series_tooltip(
     }
 
     ctx.show_view_tooltip(|| {
-        let time_label = format_time_for_tooltip(hover_time, time_type, timestamp_format);
+        let time_label =
+            format_time_for_tooltip(hover_time, time_type, app_options.timestamp_format);
         let num_omitted_rows = num_displayed_series.saturating_sub(rows.len());
-        re_plot::tooltip::show_plot_tooltip_rows(
+        PlotTooltipStyle::Compact.show_at_pointer(
             ui,
             response,
             response.id.with("all_series"),
@@ -1654,6 +1800,143 @@ fn format_time_for_tooltip(
         timestamp_format
     };
     time_type.format(re_log_types::TimeInt::new_temporal(time), tooltip_format)
+}
+
+fn format_time_delta_for_tooltip(
+    time: i64,
+    reference: i64,
+    time_type: TimeType,
+    decimals: Option<u8>,
+) -> String {
+    match time_type {
+        TimeType::Sequence => {
+            let ticks = i128::from(time) - i128::from(reference);
+            let unit = if ticks.abs() == 1 { "tick" } else { "ticks" };
+            format!("{ticks:+} {unit}")
+        }
+        TimeType::DurationNs | TimeType::TimestampNs => {
+            let sign = if time < reference { "−" } else { "+" };
+            let duration = std::time::Duration::from_nanos(time.abs_diff(reference));
+            let precision = usize::from(decimals.unwrap_or(3));
+            format!("{sign}{duration:.precision$?}")
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn show_time_cursor_values(
+    ui: &mut egui::Ui,
+    plot_rect: egui::Rect,
+    transform: &egui_plot::PlotTransform,
+    readings: impl Iterator<Item = impl std::borrow::Borrow<CursorReading>>,
+    time: i64,
+    time_x: f32,
+    reference: Option<i64>,
+    time_type: TimeType,
+    app_options: &AppOptions,
+    legend_rect: Option<egui::Rect>,
+) {
+    let plot_rect = plot_rect.intersect(ui.clip_rect());
+    if reference.is_none() && !plot_rect.x_range().contains(time_x) {
+        return;
+    }
+
+    let gap = f32::from(ui.tokens().view_padding());
+    let mut readout_rect = plot_rect.shrink(gap);
+    let align = if time_x <= readout_rect.center().x {
+        readout_rect.min.x = readout_rect.min.x.max(time_x + gap);
+        egui::Align2::LEFT_CENTER
+    } else {
+        readout_rect.max.x = readout_rect.max.x.min(time_x - gap);
+        egui::Align2::RIGHT_CENTER
+    };
+
+    if let Some(legend_rect) = legend_rect
+        && readout_rect.intersects(legend_rect)
+    {
+        if legend_rect.center().y < plot_rect.center().y {
+            readout_rect.min.y = legend_rect.bottom() + gap;
+        } else {
+            readout_rect.max.y = legend_rect.top() - gap;
+        }
+    }
+    let row_spacing = ui.tokens().text_to_icon_padding();
+    let row_height = ui.text_style_height(&egui::TextStyle::Body) + row_spacing;
+    let header_height = row_height + row_spacing;
+    let row_capacity = ((readout_rect.height() - header_height) / row_height) as usize;
+    if readout_rect.width() < 40.0 || row_capacity < 2 {
+        return;
+    }
+
+    let painter = ui.painter().with_clip_rect(plot_rect);
+    let mut rows = Vec::new();
+    let decimals = app_options.time_series_tooltip_decimals;
+    let mut total = 0;
+    for item in readings {
+        let reading = item.borrow();
+        total += 1;
+        if let Some(value) = reading.value {
+            let marker = egui::pos2(time_x, transform.position_from_point_y(value));
+            if plot_rect.contains(marker) && !legend_rect.is_some_and(|rect| rect.contains(marker))
+            {
+                painter.circle_filled(marker, 3.0, reading.color);
+            }
+        }
+        if rows.len() < row_capacity {
+            let unit = reading.unit.as_deref();
+            let mut value = reading.value.map_or_else(
+                || "—".to_owned(),
+                |v| format_series_value(v, unit, decimals),
+            );
+            if reference.is_some() {
+                let diff = Option::zip(reading.value, reading.reference_value)
+                    .map(|(v, r)| v - r)
+                    .filter(|d| d.is_finite());
+                let delta = diff.map_or_else(
+                    || "—".to_owned(),
+                    |d| {
+                        let sign = if d > 0.0 { "+" } else { "" };
+                        format!("{sign}{}", format_series_value(d, unit, decimals))
+                    },
+                );
+                value = format!("{value}  (Δ {delta})");
+            }
+            rows.push((reading.label.clone(), value, reading.color));
+        }
+    }
+
+    if rows.is_empty() && reference.is_none() {
+        return;
+    }
+    if total > rows.len() {
+        // Use the final row for the omitted series count when the values do not all fit.
+        rows.pop();
+    }
+
+    let mut overlay = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("time_cursor_values")
+            .max_rect(readout_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min))
+            .sense(egui::Sense::empty()),
+    );
+    overlay.set_clip_rect(plot_rect);
+    overlay.spacing_mut().item_spacing.y = row_spacing;
+    overlay.style_mut().interaction.selectable_labels = false;
+    let mut header = format_time_for_tooltip(time, time_type, app_options.timestamp_format);
+    if let Some(reference) = reference {
+        let delta = format_time_delta_for_tooltip(time, reference, time_type, decimals);
+        header = format!("{header}  (Δt {delta})");
+    }
+    egui::Aligned::new(align).show(&mut overlay, |ui| {
+        PlotTooltipStyle::Compact.show_rows(
+            ui,
+            &header,
+            rows.iter()
+                .map(|(label, value, color)| (label.as_str(), value.as_str(), *color)),
+            total - rows.len(),
+        );
+    });
 }
 
 fn paint_time_range_highlight(
@@ -1690,6 +1973,71 @@ fn paint_time_range_highlight(
     );
 }
 
+/// The diamond owns the reference drag, leaving the playback cursor grabbable below it
+/// even when the two cursors coincide.
+#[expect(clippy::too_many_arguments)]
+fn reference_cursor_ui(
+    ctx: &ViewerContext<'_>,
+    ui: &egui::Ui,
+    id: egui::Id,
+    handle: egui::Rect,
+    transform: &egui_plot::PlotTransform,
+    time_offset: i64,
+    timeline_range: AbsoluteTimeRange,
+    primary_box_zoom: bool,
+) {
+    let plot = *transform.frame();
+    let center = handle.center();
+    if !plot.x_range().contains(center.x) && !ui.is_being_dragged(id) {
+        return;
+    }
+
+    let hit_rect = handle.intersect(plot);
+    let handle_response = ui.interact(hit_rect, id, egui::Sense::hover());
+    handle_response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Reference cursor"));
+    let hovered = ui.rect_contains_pointer(hit_rect);
+    if hovered && !primary_box_zoom && ui.input(|i| i.pointer.primary_pressed()) {
+        ui.set_dragged_id(id);
+    }
+    let dragged = ui.is_being_dragged(id);
+    if dragged && let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+        let t = (transform.value_from_position(pos).x.round() as i64).saturating_add(time_offset);
+        let time = re_log_types::TimeInt::saturated_temporal_i64(t)
+            .clamp(timeline_range.min, timeline_range.max);
+        if ctx.time_ctrl.reference_time() != Some(time) {
+            ctx.send_time_commands([re_viewer_context::TimeControlCommand::SetReferenceTime {
+                timeline: *ctx.time_ctrl.timeline_name(),
+                time: Some(time),
+            }]);
+        }
+    }
+    if !primary_box_zoom && (hovered || dragged) {
+        ui.ctx()
+            .set_cursor_icon(re_viewer_context::MOVE_TIME_CURSOR_ICON);
+    }
+    let painter = ui.painter().with_clip_rect(plot);
+    let color = ui.visuals().selection.stroke.color;
+    let stroke = egui::Stroke::new(if hovered || dragged { 2.0 } else { 1.5 }, color);
+    painter.extend(egui::Shape::dashed_line(
+        &[
+            egui::pos2(center.x, plot.top()),
+            egui::pos2(center.x, plot.bottom()),
+        ],
+        stroke,
+        5.0,
+        4.0,
+    ));
+    let (dx, dy) = (egui::vec2(5.0, 0.0), egui::vec2(0.0, 6.0));
+    painter.add(egui::Shape::convex_polygon(
+        vec![center - dy, center + dx, center + dy, center - dx],
+        color,
+        egui::Stroke::NONE,
+    ));
+}
+
+/// Paints the time cursor and returns the time and screen position of the visible line.
+#[expect(clippy::too_many_arguments)]
 fn paint_time_cursor(
     ctx: &ViewerContext<'_>,
     ui: &egui::Ui,
@@ -1697,30 +2045,29 @@ fn paint_time_cursor(
     transform: &egui_plot::PlotTransform,
     time_offset: i64,
     current_time: Option<i64>,
+    timeline_range: AbsoluteTimeRange,
     view_time_range: &re_sdk_types::blueprint::components::TimeRange,
     new_view_time_range: &mut Option<TimeRange>,
-) {
-    // Decide if the time cursor should be displayed, and if so where:
-    let time_x = current_time
-        .map(|current_time| (current_time.saturating_sub(time_offset)) as f64)
-        .filter(|&x| {
-            // only display the time cursor when it's actually above the plot area
-            transform.bounds().min()[0] <= x && x <= transform.bounds().max()[0]
-        })
-        .map(|x| transform.position_from_point(&PlotPoint::new(x, 0.0)).x);
+    block_cursor_grab: bool,
+) -> Option<(i64, f32)> {
+    let mut time = current_time?;
+    let time_x_at =
+        |time: i64| transform.position_from_point_x(time.saturating_sub(time_offset) as f64);
+    let mut time_x = time_x_at(time);
 
-    let Some(mut time_x) = time_x else {
-        return;
-    };
+    let time_drag_id = ui.make_persistent_id("time_drag");
+    let is_being_dragged = ui.is_being_dragged(time_drag_id);
+    let plot_x_range = response.rect.x_range();
+    if !is_being_dragged && !plot_x_range.contains(time_x) {
+        return None;
+    }
 
     let interact_radius = ui.style().interaction.resize_grab_radius_side;
     let line_rect = egui::Rect::from_x_y_ranges(time_x..=time_x, response.rect.y_range())
-        .expand(interact_radius);
+        .expand2(egui::vec2(interact_radius, 0.0));
 
-    let time_drag_id = ui.make_persistent_id("time_drag");
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-    let is_near = ui.rect_contains_pointer(line_rect);
-    let is_being_dragged = ui.is_being_dragged(time_drag_id);
+    let is_near = !block_cursor_grab && ui.rect_contains_pointer(line_rect);
 
     if is_near || is_being_dragged {
         ui.ctx()
@@ -1745,13 +2092,16 @@ fn paint_time_cursor(
                 .value_from_position(pointer_pos + aim_radius * Vec2::X)
                 .x,
         );
-        let new_time = time_offset + new_offset_time.round() as i64;
-
-        // Avoid frame-delay:
-        time_x = pointer_pos.x;
+        let new_time = time_offset.saturating_add(new_offset_time.round() as i64);
+        time = new_time.clamp(timeline_range.min.as_i64(), timeline_range.max.as_i64());
+        time_x = time_x_at(time);
 
         *new_view_time_range =
-            re_view::set_time_cursor(ctx, current_time, Some(&view_time_range.0), new_time.into());
+            re_view::set_time_cursor(ctx, current_time, Some(&view_time_range.0), time.into());
+    }
+
+    if !plot_x_range.contains(time_x) {
+        return None;
     }
 
     let highlighted = is_near || is_being_dragged;
@@ -1764,11 +2114,54 @@ fn paint_time_cursor(
     };
 
     ui.paint_time_cursor_with_style(ui.painter(), style, time_x, response.rect.y_range());
+    Some((time, time_x))
 }
 
-fn reset_view(ctx: &ViewerContext<'_>, time_axis: &ViewProperty, scalar_axis: &ViewProperty) {
-    scalar_axis.reset_blueprint_component(ctx, ScalarAxis::descriptor_range());
-    time_axis.reset_blueprint_component(ctx, TimeAxis::descriptor_view_range());
+/// Handle axis gestures against the blueprint range resolved for this frame's playback time.
+fn plot_axis_ui(
+    ui: &egui::Ui,
+    axis: egui_plot::Axis,
+    rect: egui::Rect,
+    range: Range1D,
+) -> (Range1D, bool) {
+    if !rect.is_positive() {
+        return (range, false);
+    }
+    let (screen_start, screen_end, cursor) = match axis {
+        egui_plot::Axis::X => (
+            rect.left(),
+            rect.right(),
+            egui::CursorIcon::ResizeHorizontal,
+        ),
+        egui_plot::Axis::Y => (rect.bottom(), rect.top(), egui::CursorIcon::ResizeVertical),
+    };
+    let index = usize::from(axis);
+    let response = ui
+        .interact(
+            rect,
+            ui.make_persistent_id(index),
+            egui::Sense::CLICK | egui::Sense::DRAG,
+        )
+        .on_hover_cursor(cursor);
+    let delta = response.drag_delta()[index];
+    if response.dragged_by(egui::PointerButton::Primary)
+        && delta != 0.0
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+    {
+        let anchor = egui::remap(
+            f64::from(origin[index]),
+            f64::from(screen_start)..=f64::from(screen_end),
+            range,
+        );
+        // Multiplicative zoom gives the same scale whether motion arrives in one frame or many.
+        let scale = (-0.02 * f64::from(delta)).exp();
+        let start = anchor + (range.start() - anchor) * scale;
+        let end = anchor + (range.end() - anchor) * scale;
+        if start.is_finite() && end.is_finite() && start < end {
+            return (Range1D::new(start, end), false);
+        }
+    }
+    (range, response.double_clicked())
 }
 
 /// axis = 0 is the x axis
@@ -2120,6 +2513,23 @@ mod tests {
     use crate::StepMode;
 
     #[test]
+    fn time_delta_respects_tooltip_decimal_places() {
+        let reference = 1_700_000_000_000_000_000;
+        for (time_type, delta, decimals, expected) in [
+            (TimeType::DurationNs, 3_669_205_789, None, "+3.669s"),
+            (TimeType::TimestampNs, -3_669_205_789, Some(2), "−3.67s"),
+            (TimeType::DurationNs, 1_999_999, Some(0), "+2ms"),
+            (TimeType::TimestampNs, 1_234, Some(5), "+1.23400µs"),
+            (TimeType::Sequence, 1, Some(2), "+1 tick"),
+        ] {
+            assert_eq!(
+                format_time_delta_for_tooltip(reference + delta, reference, time_type, decimals),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn test_interpolated_series_value_respects_line_modes() {
         assert_eq!(
             interpolated_series_value(PlotSeriesKind::Continuous, 5, 0, 0.0, 10, 10.0),
@@ -2224,7 +2634,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tooltip_value_at_hover_uses_exact_finite_sample() {
+    fn test_series_value_at_time_uses_exact_finite_sample() {
         let points = [(0, f64::NAN), (1, 5.0), (2, f64::NAN)];
 
         for kind in [
@@ -2233,7 +2643,7 @@ mod tests {
             PlotSeriesKind::Stepped(StepMode::Before),
             PlotSeriesKind::Stepped(StepMode::Mid),
         ] {
-            assert_eq!(tooltip_value_at_hover(&points, kind, 1), Some(5.0));
+            assert_eq!(series_value_at_time(&points, kind, 1), Some(5.0));
         }
     }
 

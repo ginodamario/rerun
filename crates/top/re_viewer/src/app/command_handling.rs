@@ -1051,7 +1051,9 @@ impl AppCore {
             UICommand::OpenFile => {
                 use re_data_source::LogDataSource;
                 use re_log_msg::FileSource;
-                for file_path in open_file_dialog_native(self.startup.main_thread_token) {
+                for file_path in
+                    open_file_dialog_native(self.startup.main_thread_token, &self.state)
+                {
                     self.command_sender
                         .send_system(SystemCommand::LoadDataSource(LogDataSource::File {
                             file_source: FileSource::FileDialog {
@@ -1084,7 +1086,9 @@ impl AppCore {
             UICommand::ImportFileIntoCurrentRecording => {
                 use re_data_source::LogDataSource;
                 use re_log_msg::FileSource;
-                for file_path in open_file_dialog_native(self.startup.main_thread_token) {
+                for file_path in
+                    open_file_dialog_native(self.startup.main_thread_token, &self.state)
+                {
                     self.command_sender
                         .send_system(SystemCommand::LoadDataSource(LogDataSource::File {
                             file_source: FileSource::FileDialog {
@@ -1264,6 +1268,9 @@ impl AppCore {
                 if !app_blueprint.selection_panel_state().is_expanded() {
                     app_blueprint.toggle_selection_panel(&self.command_sender);
                 }
+            }
+            UICommand::CloseSidePanels => {
+                app_blueprint.close_side_panels(&self.command_sender);
             }
             UICommand::ToggleAgentPanel => {
                 self.toggle_agent_panel();
@@ -1573,12 +1580,31 @@ impl AppCore {
                 app_blueprint.toggle_time_panel(&self.command_sender);
             }
 
+            RecordingCommandKind::JumpToTime => {
+                if let Some(store) = store_context
+                    && store.recording_store_id() == &recording_id
+                    && !(app_blueprint.time_panel_state().is_hidden()
+                        && app_blueprint.time_panel_overridden())
+                {
+                    let timestamp_format = self.app_options().timestamp_format;
+                    if self
+                        .state
+                        .time_panel
+                        .focus_current_time(egui_ctx, store, timestamp_format)
+                        && app_blueprint.time_panel_state().is_hidden()
+                    {
+                        app_blueprint.toggle_time_panel(&self.command_sender);
+                    }
+                }
+            }
+
             #[cfg(debug_assertions)]
             RecordingCommandKind::ToggleBlueprintInspectionPanel => {
                 self.app_options_mut().inspect_blueprint_timeline ^= true;
             }
 
             RecordingCommandKind::TogglePlayPause
+            | RecordingCommandKind::ToggleReferenceCursor
             | RecordingCommandKind::SeekToPreviousEvent
             | RecordingCommandKind::SeekToNextEvent
             | RecordingCommandKind::SeekBackwardShort
@@ -1587,6 +1613,8 @@ impl AppCore {
             | RecordingCommandKind::SeekForwardLong
             | RecordingCommandKind::SeekToStart
             | RecordingCommandKind::SeekToEndAndFollow
+            | RecordingCommandKind::HalvePlaybackSpeed
+            | RecordingCommandKind::DoublePlaybackSpeed
             | RecordingCommandKind::PlaybackSpeed(_) => {
                 if let Some(time_command) = TimeControlCommand::from_recording_command(kind) {
                     self.command_sender
@@ -2001,9 +2029,22 @@ pub(super) fn handle_time_ctrl_event(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn blueprint_file_dialog(state: &crate::AppState) -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new();
+    if let Some(dir) = state.blueprint_directory() {
+        dialog.set_directory(dir)
+    } else {
+        dialog
+    }
+}
+
 /// [This may only be called on the main thread](https://docs.rs/rfd/latest/rfd/#macos-non-windowed-applications-async-and-threading).
 #[cfg(not(target_arch = "wasm32"))]
-fn open_file_dialog_native(_: crate::MainThreadToken) -> Vec<std::path::PathBuf> {
+fn open_file_dialog_native(
+    _: crate::MainThreadToken,
+    state: &crate::AppState,
+) -> Vec<std::path::PathBuf> {
     re_tracing::profile_function!();
 
     let supported: Vec<_> = if re_importer::iter_external_importers().len() == 0 {
@@ -2012,7 +2053,7 @@ fn open_file_dialog_native(_: crate::MainThreadToken) -> Vec<std::path::PathBuf>
         vec![]
     };
 
-    let mut dialog = rfd::FileDialog::new();
+    let mut dialog = blueprint_file_dialog(state);
 
     // If there's at least one external loader registered, then literally anything goes!
     if !supported.is_empty() {
@@ -2068,6 +2109,7 @@ fn save_recording(
     };
     save_entity_db(
         app,
+        StoreKind::Recording,
         RrdSnapshot::recording(entity_db, loop_selection),
         file_name,
         title.to_owned(),
@@ -2093,7 +2135,13 @@ fn save_blueprint(
         crate::saving::sanitize_app_id(store_context.application_id())
     );
 
-    save_entity_db(app, snapshot, file_name, "Save blueprint".to_owned())
+    save_entity_db(
+        app,
+        StoreKind::Blueprint,
+        snapshot,
+        file_name,
+        "Save blueprint".to_owned(),
+    )
 }
 
 // TODO(emilk): unify this with `ViewerContext::save_file_dialog`
@@ -2101,6 +2149,7 @@ fn save_blueprint(
 #[allow(clippy::unnecessary_wraps)] // cannot return error on web
 fn save_entity_db(
     #[allow(clippy::allow_attributes, unused_variables)] app: &mut AppCore, // only used on native
+    #[allow(clippy::allow_attributes, unused_variables)] store_kind: StoreKind, // only used on native
     snapshot: crate::saving::RrdSnapshot,
     file_name: String,
     title: String,
@@ -2124,12 +2173,18 @@ fn save_entity_db(
             // Native
             let path = {
                 re_tracing::profile_scope!("file_dialog");
-                rfd::FileDialog::new()
-                    .set_file_name(file_name)
+                let dialog = match store_kind {
+                    StoreKind::Blueprint => blueprint_file_dialog(&app.state),
+                    StoreKind::Recording => rfd::FileDialog::new(),
+                };
+                dialog.set_file_name(file_name)
                     .set_title(title)
                     .save_file()
             };
             if let Some(path) = path {
+                if store_kind == StoreKind::Blueprint {
+                    app.state.remember_blueprint_file(&path);
+                }
                 app.background_tasks.spawn_file_saver(move || {
                     crate::saving::encode_to_file(version, &path, messages.into_iter())?;
                     Ok(path)
@@ -2164,4 +2219,143 @@ async fn async_save_dialog(
     let mut bytes = Vec::new();
     re_log_encoding::Encoder::encode_into(rrd_version, options, messages, &mut bytes)?;
     file_handle.write(&bytes).await.context("Failed to save")
+}
+
+#[cfg(all(test, feature = "testing"))]
+#[tokio::test]
+async fn reference_cursor_shortcut() {
+    use egui::Key;
+    use egui_kittest::kittest::Queryable as _;
+    use re_log_types::{StoreId, StoreKind};
+    use re_viewer_context::{Route, SystemCommandSender as _};
+
+    let mut harness = crate::viewer_test_utils::viewer_harness(&Default::default());
+    let recording_id = StoreId::random(StoreKind::Recording, "reference_shortcut");
+    let app = harness.state_mut();
+    app.store_hub_mut().entity_db_entry(&recording_id);
+    app.command_sender
+        .send_system(SystemCommand::SetRoute(Route::LocalRecording {
+            recording_id: recording_id.clone(),
+        }));
+    harness.run_steps(3);
+    harness
+        .state()
+        .command_sender
+        .send_system(SystemCommand::TimeControlCommands {
+            store_id: Some(recording_id.clone()),
+            time_commands: vec![
+                TimeControlCommand::Pause,
+                TimeControlCommand::SetTime(42_i64.into()),
+            ],
+            reply: None,
+        });
+    harness.run_steps(3);
+
+    let reference = |harness: &egui_kittest::Harness<'_, crate::App>| {
+        harness
+            .state()
+            .stores
+            .time_control(&recording_id)
+            .expect("the active recording has a time control")
+            .reference_time()
+            .map(|t| t.as_i64())
+    };
+    harness.key_press(Key::C);
+    harness.run_steps(3);
+    assert_eq!(reference(&harness), Some(42));
+
+    harness
+        .get_by_label_contains("Search commands or ask agent…")
+        .click();
+    harness.run_steps(3);
+    harness.key_press(Key::C);
+    harness.run_steps(3);
+    assert_eq!(
+        reference(&harness),
+        Some(42),
+        "typing in search keeps the reference pinned"
+    );
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+
+    harness.key_press(Key::C);
+    harness.run_steps(3);
+    assert_eq!(reference(&harness), None);
+}
+
+#[cfg(all(test, feature = "testing"))]
+#[tokio::test]
+async fn jump_to_time_shortcut() {
+    use egui::{Event, Key, Modifiers};
+    use egui_kittest::kittest::Queryable as _;
+    use re_log_types::Timeline;
+    use re_sdk_types::archetypes::Scalars;
+
+    let mut harness = crate::viewer_test_utils::viewer_harness(&Default::default());
+    let recording_id = StoreId::random(StoreKind::Recording, "jump_to_time");
+    let timeline = Timeline::new_duration("elapsed");
+    let chunk = re_chunk::Chunk::builder("signal")
+        .with_archetype_auto_row([(timeline, 0)], &Scalars::single(0.0))
+        .with_archetype_auto_row([(timeline, 20_000_000_000_i64)], &Scalars::single(1.0))
+        .build()
+        .expect("valid scalar data");
+    let app = harness.state_mut();
+    app.store_hub_mut()
+        .entity_db_entry(&recording_id)
+        .add_chunk(&Arc::new(chunk))
+        .unwrap();
+    app.command_sender
+        .send_system(SystemCommand::SetRoute(Route::LocalRecording {
+            recording_id: recording_id.clone(),
+        }));
+    harness.run_steps(3);
+    harness
+        .state()
+        .command_sender
+        .send_system(SystemCommand::TimeControlCommands {
+            store_id: Some(recording_id.clone()),
+            time_commands: vec![
+                TimeControlCommand::SetActiveTimeline(*timeline.name()),
+                TimeControlCommand::Pause,
+                TimeControlCommand::SetTime(2_000_000_000_i64.into()),
+            ],
+            reply: None,
+        });
+    harness.run_steps(3);
+
+    let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+    harness.key_press_modifiers(ctrl_shift, Key::C);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Current time").is_none());
+    harness.key_press(Key::T);
+    harness.run_steps(3);
+    assert!(harness.get_by_label("Current time").is_focused());
+    harness.event(Event::Text("12.5s".to_owned()));
+    harness.run_steps(1);
+    assert_eq!(
+        harness.get_by_label("Current time").value().as_deref(),
+        Some("12.5s")
+    );
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    let time = |harness: &egui_kittest::Harness<'_, crate::App>| {
+        harness
+            .state()
+            .stores
+            .time_control(&recording_id)
+            .unwrap()
+            .time_i64()
+    };
+    assert_eq!(time(&harness), Some(12_500_000_000));
+
+    harness.key_press_modifiers(ctrl_shift, Key::T);
+    harness.run_steps(3);
+    harness.key_press(Key::T);
+    harness.run_steps(3);
+    assert!(harness.get_by_label("Current time").is_focused());
+    harness.event(Event::Text("4s".to_owned()));
+    harness.run_steps(1);
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    assert_eq!(time(&harness), Some(12_500_000_000));
 }
