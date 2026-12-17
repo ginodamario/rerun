@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use re_chunk_store::ChunkTrackingMode;
-use re_log_types::EntityPath;
+use re_chunk_store::{ChunkTrackingMode, LatestAtQuery};
+use re_log_types::{EntityPath, TimeInt, TimelineName};
 use re_renderer::external::re_video::VideoLoadError;
 use re_renderer::video::Video;
 use re_sdk_types::Archetype as _;
@@ -39,6 +39,18 @@ impl IdentifiedViewSystem for VideoFrameReferenceVisualizer {
 }
 
 impl VisualizerSystem for VideoFrameReferenceVisualizer {
+    fn selection_ui(
+        &self,
+        ctx: &ViewContext<'_>,
+        ui: &mut egui::Ui,
+        data_result: &re_viewer_context::DataResult,
+        _instruction: &re_viewer_context::VisualizerInstruction,
+        _type_report: Option<&re_viewer_context::VisualizerTypeReport>,
+    ) -> bool {
+        Self::delay_ui(ctx, ui, &data_result.entity_path);
+        false
+    }
+
     fn visualizer_query_info(
         &self,
         _app_options: &re_viewer_context::AppOptions,
@@ -140,7 +152,101 @@ impl VisualizerSystem for VideoFrameReferenceVisualizer {
     }
 }
 
+// Timing corrections belong to one recording, even when flights share a blueprint.
+fn delay_id(ctx: &ViewContext<'_>, entity_path: &EntityPath, timeline: TimelineName) -> egui::Id {
+    egui::Id::unique((
+        "video_delay",
+        ctx.store_id(),
+        ctx.view_id,
+        entity_path,
+        timeline,
+    ))
+}
+
+fn video_delay_ui(ui: &mut egui::Ui, id: egui::Id) {
+    let mut seconds = ui.data(|data| data.get_temp::<f64>(id)).unwrap_or_default();
+
+    ui.horizontal(|ui| {
+        let label = ui.label("Video delay");
+        let response = ui
+            .add(
+                egui::DragValue::new(&mut seconds)
+                    .speed(0.01)
+                    .fixed_decimals(3)
+                    .suffix(" s"),
+            )
+            .labelled_by(label.id)
+            .on_hover_text(
+                "Positive values show this video later, negative values show it earlier.\n\
+                 Drag, Shift-drag for fine adjustments, or click to type seconds.\n\
+                 A nonzero delay takes precedence over the visible time range for this video.",
+            );
+
+        if ui.small_button("Reset").clicked() {
+            seconds = 0.0;
+        } else if !response.changed() {
+            return;
+        }
+        ui.data_mut(|data| {
+            if seconds == 0.0 {
+                data.remove::<f64>(id);
+            } else {
+                data.insert_temp(id, seconds);
+            }
+        });
+        ui.ctx().request_repaint();
+    });
+}
+
+fn delayed_query(
+    ctx: &egui::Context,
+    id: egui::Id,
+    query: &LatestAtQuery,
+) -> Option<LatestAtQuery> {
+    let seconds = ctx.data(|data| data.get_temp::<f64>(id))?;
+    let delay = TimeInt::from_secs(seconds);
+    Some(LatestAtQuery::new(
+        query.timeline()?,
+        query.at().saturating_sub(delay.as_i64()),
+    ))
+}
+
 impl VideoFrameReferenceVisualizer {
+    pub(crate) fn view_delay_ui(ctx: &ViewContext<'_>, ui: &mut egui::Ui) {
+        // The view has an unambiguous delay only if it shows a single video.
+        // In a composite view each video has its own control in the entity inspector.
+        let mut videos = ctx.query_result.tree.iter_data_results().filter(|data| {
+            data.visible
+                && data
+                    .visualizer_instructions
+                    .iter()
+                    .any(|v| v.visualizer_type == Self::identifier())
+        });
+        if let Some(video) = videos.next()
+            && videos.next().is_none()
+        {
+            Self::delay_ui(ctx, ui, &video.entity_path);
+        }
+    }
+
+    fn delay_ui(ctx: &ViewContext<'_>, ui: &mut egui::Ui, entity_path: &EntityPath) {
+        if let Some(timeline) = ctx.viewer_ctx.time_ctrl.timeline()
+            && timeline.typ().is_temporal()
+        {
+            let id = delay_id(ctx, entity_path, *timeline.name());
+            video_delay_ui(ui, id);
+        }
+    }
+
+    pub(crate) fn delayed_query(
+        ctx: &ViewContext<'_>,
+        entity_path: &EntityPath,
+        query: &ViewQuery<'_>,
+    ) -> Option<LatestAtQuery> {
+        let id = delay_id(ctx, entity_path, query.timeline);
+        delayed_query(ctx.egui_ctx(), id, &query.latest_at_query())
+    }
+
     fn process_video_frame(
         data: &mut SpatialViewVisualizerData,
         ctx: &re_viewer_context::QueryContext<'_>,
@@ -397,4 +503,62 @@ fn latest_at_query_video_stream_from_datastore(
             ChunkTrackingMode::Report,
         )
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use re_test_context::external::egui_kittest::{Harness, kittest::Queryable as _};
+
+    use super::*;
+
+    #[test]
+    fn dragging_right_delays_playback_while_paused() {
+        let id = egui::Id::unique("video");
+        let cursor = LatestAtQuery::new("time".into(), TimeInt::from_secs(7.0));
+        let mut harness = Harness::new_ui(|ui| video_delay_ui(ui, id));
+        harness.run();
+        let start = harness.get_by_role(egui::Role::SpinButton).rect().center();
+        let end = start + egui::vec2(48.0, 0.0);
+        harness.hover_at(start);
+        harness.drag_at(start);
+        harness.step();
+        harness.hover_at(end);
+        harness.step();
+        harness.drop_at(end);
+        harness.run();
+        assert!(
+            delayed_query(&harness.ctx, id, &cursor).is_some_and(|query| query.at() < cursor.at()),
+            "A positive delay should select an earlier frame at the same cursor position",
+        );
+    }
+
+    #[test]
+    fn video_delay_shifts_one_camera_and_resets() {
+        let id = egui::Id::unique("camera");
+        let other = egui::Id::unique("other");
+        let cursor = LatestAtQuery::new("time".into(), TimeInt::from_secs(12.0));
+        let mut harness = Harness::new_ui(|ui| video_delay_ui(ui, id));
+        harness.run();
+        assert_eq!(delayed_query(&harness.ctx, id, &cursor), None);
+
+        for (input, expected) in [("2.125", 9.875), ("-0.25", 12.25)] {
+            harness.get_by_role(egui::Role::SpinButton).click();
+            harness.run();
+            harness.get_by_role(egui::Role::SpinButton).type_text(input);
+            harness.key_press(egui::Key::Enter);
+            harness.run();
+            assert_eq!(
+                delayed_query(&harness.ctx, id, &cursor),
+                Some(LatestAtQuery::new(
+                    "time".into(),
+                    TimeInt::from_secs(expected)
+                )),
+            );
+            assert_eq!(delayed_query(&harness.ctx, other, &cursor), None);
+        }
+
+        harness.get_by_label("Reset").click();
+        harness.run();
+        assert_eq!(delayed_query(&harness.ctx, id, &cursor), None);
+    }
 }
