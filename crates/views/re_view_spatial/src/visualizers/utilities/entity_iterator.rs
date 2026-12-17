@@ -8,6 +8,7 @@ use re_viewer_context::{
 use crate::contexts::{
     EntityDepthOffsets, SpatialSceneVisualizerInstructionContext, TransformTreeContext,
 };
+use crate::visualizers::VideoFrameReferenceVisualizer;
 use crate::visualizers::utilities::{
     spatial_view_kind_from_affinity, transform_info_for_archetype_or_report_error,
 };
@@ -79,14 +80,29 @@ where
             view_class_identifier: context_systems.view_class_identifier(),
         };
 
-        let results =
-            data_result.query_archetype_with_history::<A>(ctx, query, visualizer_instruction);
+        // With a delay, select one frame at the shifted cursor even across gaps in the video.
+        let mut entity_query = latest_at.clone();
+        let results = if system_identifier == VideoFrameReferenceVisualizer::identifier()
+            && let Some(shifted) =
+                VideoFrameReferenceVisualizer::delayed_query(ctx, entity_path, query)
+        {
+            entity_query = shifted;
+            let results = re_view::latest_at_with_blueprint_resolved_data(
+                ctx,
+                &entity_query,
+                data_result,
+                A::all_component_identifiers(),
+                Some(visualizer_instruction),
+            );
+            (entity_query.clone(), results).into()
+        } else {
+            data_result.query_archetype_with_history::<A>(ctx, query, visualizer_instruction)
+        };
 
         let visualizer_instruction_result =
             VisualizerInstructionQueryResults::new(visualizer_instruction, &results, output);
 
-        let mut query_ctx =
-            ctx.query_context(data_result, latest_at.clone(), visualizer_instruction.id);
+        let mut query_ctx = ctx.query_context(data_result, entity_query, visualizer_instruction.id);
         query_ctx.archetype_name = Some(A::name());
 
         {

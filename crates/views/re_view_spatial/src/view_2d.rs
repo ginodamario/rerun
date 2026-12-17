@@ -26,7 +26,7 @@ use crate::ui::SpatialViewState;
 #[cfg(debug_assertions)]
 use crate::ui::bbox_debug_ui;
 use crate::ui_2d::is_valid_view_coordinates_2d;
-use crate::visualizers::register_2d_spatial_visualizers;
+use crate::visualizers::{VideoFrameReferenceVisualizer, register_2d_spatial_visualizers};
 
 #[derive(Default)]
 pub struct SpatialView2D;
@@ -249,6 +249,8 @@ impl ViewClass for SpatialView2D {
                 #[cfg(debug_assertions)]
                 bbox_debug_ui(ui, state);
             });
+
+            VideoFrameReferenceVisualizer::view_delay_ui(ctx, ui);
 
             re_ui::list_item::list_item_scope(ui, "spatial_view2d_selection_ui", |ui| {
                 crate::ui_2d::spatial_information_ui_2d(ctx, ui);

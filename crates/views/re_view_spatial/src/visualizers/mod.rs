@@ -34,7 +34,9 @@ pub use utilities::{
     SpatialViewVisualizerData, UiLabel, UiLabelStyle, UiLabelTarget, entity_from_grid_transform,
     entity_iterator, iter_spatial_data, process_labels_3d, textured_rect_from_image,
 };
-pub use video::{EncodedDepthImageVisualizer, EncodedDepthImageVisualizerOutput};
+pub use video::{
+    EncodedDepthImageVisualizer, EncodedDepthImageVisualizerOutput, VideoFrameReferenceVisualizer,
+};
 
 /// Shows a loading animation in a spatial view.
 ///
