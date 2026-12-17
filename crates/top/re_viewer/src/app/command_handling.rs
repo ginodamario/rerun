@@ -2174,7 +2174,8 @@ fn save_entity_db(
             let path = {
                 re_tracing::profile_scope!("file_dialog");
                 let dialog = match store_kind {
-                    StoreKind::Blueprint => blueprint_file_dialog(&app.state),
+                    StoreKind::Blueprint => blueprint_file_dialog(&app.state)
+                        .add_filter("Rerun blueprint", &["rbl"]),
                     StoreKind::Recording => rfd::FileDialog::new(),
                 };
                 dialog.set_file_name(file_name)
