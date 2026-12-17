@@ -247,6 +247,42 @@ fn test_time_cursor_values_follow_timeline() {
     harness.get_by_label("Speed 4");
 }
 
+/// Changing the width of live values must not discard the whole viewer's input pass.
+#[test]
+fn playback_readout_changes_width_in_one_pass() {
+    use re_sdk_types::blueprint::components::PlayState;
+    use re_viewer_context::TimeControlCommand;
+
+    let mut ctx = TestContext::new_with_view_class::<TimeSeriesView>();
+    let timeline = Timeline::log_tick();
+    for (tick, value) in [(0, 0.0), (1, 1.0), (2, -1234.0), (3, 2.0), (4, 0.0)] {
+        ctx.log_entity("speed", |b| {
+            b.with_archetype_auto_row([(timeline, tick)], &Scalars::single(value))
+        });
+    }
+    ctx.set_active_timeline(*timeline.name());
+    ctx.send_time_commands(
+        ctx.active_store_id(),
+        [TimeControlCommand::SetPlayState(PlayState::Playing)],
+    );
+    ctx.set_time(1_i64);
+    let view_id = ctx.setup_viewport_blueprint(|_, blueprint| {
+        blueprint.add_view_at_root(ViewBlueprint::new_with_root_wildcard(
+            TimeSeriesView::identifier(),
+        ))
+    });
+    let mut harness = ctx
+        .setup_kittest_for_rendering_ui(egui::vec2(500.0, 300.0))
+        .build_ui(|ui| ctx.run_with_single_view(ui, view_id));
+    harness.run();
+    for tick in [2_i64, 3] {
+        ctx.set_time(tick);
+        harness.step();
+        harness.get_by_label(&format!("#{tick}"));
+        assert_eq!(harness.output().platform_output.num_completed_passes, 1);
+    }
+}
+
 #[test]
 fn shared_reference_survives_drag_and_offscreen_comparison() {
     use re_sdk_types::blueprint::archetypes::TimeAxis;

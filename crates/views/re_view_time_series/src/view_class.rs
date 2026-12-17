@@ -1937,7 +1937,7 @@ fn show_time_cursor_values(
         let delta = format_time_delta_for_tooltip(time, reference, time_type, decimals);
         header = format!("{header}  (Δt {delta})");
     }
-    egui::Aligned::new(align).show(&mut overlay, |ui| {
+    let show_rows = |ui: &mut egui::Ui| {
         PlotTooltipStyle::Compact.show_rows(
             ui,
             &header,
@@ -1945,7 +1945,17 @@ fn show_time_cursor_values(
                 .map(|(label, value, color)| (label.as_str(), value.as_str(), *color)),
             total - rows.len(),
         );
-    });
+    };
+
+    // Live values change width on almost every tick. Measure only this readout so
+    // aligning it never discards the viewer pass that handled the pointer input.
+    let mut measure = overlay.new_child(egui::UiBuilder::new().sizing_pass().invisible());
+    show_rows(&mut measure);
+    let aligned = align.align_size_within_rect(measure.min_size(), readout_rect);
+    // Keep the same wrapping width as the measurement, including for truncated values.
+    let offset = (aligned.min - readout_rect.min).max(egui::Vec2::ZERO);
+    let rect = readout_rect.translate(offset);
+    show_rows(&mut overlay.new_child(egui::UiBuilder::new().max_rect(rect)));
 }
 
 fn paint_time_range_highlight(
